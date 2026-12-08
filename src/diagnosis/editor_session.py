@@ -124,7 +124,9 @@ def _parse_calls(text: str, schemas: dict) -> list[tuple[str, dict]]:
     return calls
 
 
-def _generate_turn(model, tokenizer, messages, schemas, max_new_tokens, max_time, *, enable_thinking):
+def _generate_turn(model, tokenizer, messages, schemas, max_new_tokens, max_time, *, enable_thinking, max_thinking_tokens=None):
+    import torch
+
     rendered = tokenizer.apply_chat_template(
         messages,
         tools=schemas,
@@ -135,19 +137,49 @@ def _generate_turn(model, tokenizer, messages, schemas, max_new_tokens, max_time
     inputs = tokenizer(rendered, add_special_tokens=False, return_tensors="pt")
     device = model.get_input_embeddings().weight.device
     inputs = inputs.to(device)
+    prompt_len = inputs["input_ids"].shape[-1]
+
+    eos = getattr(model.generation_config, "eos_token_id", None)
+    end_ids = set(eos if isinstance(eos, (list, tuple)) else [eos])
+    end_ids.update((tokenizer.eos_token_id, tokenizer.pad_token_id))
+    end_ids.discard(None)
+
+    first_budget = max_new_tokens
+    if enable_thinking and max_thinking_tokens and max_thinking_tokens < max_new_tokens:
+        first_budget = max_thinking_tokens
+
     generated = model.generate(
         input_ids=inputs["input_ids"],
         attention_mask=inputs.get("attention_mask"),
-        max_new_tokens=max_new_tokens,
+        max_new_tokens=first_budget,
         max_time=max_time,
         do_sample=False,
         use_cache=True,
     )
-    new_tokens = generated[0, inputs["input_ids"].shape[-1]:].tolist()
+    new_tokens = generated[0, prompt_len:].tolist()
     raw = tokenizer.decode(new_tokens, skip_special_tokens=False)
-    eos = getattr(model.generation_config, "eos_token_id", None)
-    end_ids = set(eos if isinstance(eos, (list, tuple)) else [eos])
-    end_ids.update((tokenizer.eos_token_id, tokenizer.pad_token_id))
+
+    # Budget-forcing: if thinking hit the cap without finishing, force </think> and generate the tool call cleanly
+    if enable_thinking and max_thinking_tokens and len(new_tokens) >= first_budget and (not new_tokens or new_tokens[-1] not in end_ids):
+        rem_budget = max(256, max_new_tokens - len(new_tokens))
+        if "</think>" not in raw:
+            close_ids = tokenizer.encode("\n</think>\n", add_special_tokens=False)
+            close_t = torch.tensor([close_ids], dtype=generated.dtype, device=device)
+            continued = torch.cat([generated, close_t], dim=1)
+        else:
+            continued = generated
+        attn2 = torch.ones_like(continued)
+        generated2 = model.generate(
+            input_ids=continued,
+            attention_mask=attn2,
+            max_new_tokens=rem_budget,
+            max_time=max_time,
+            do_sample=False,
+            use_cache=True,
+        )
+        new_tokens = generated2[0, prompt_len:].tolist()
+        raw = tokenizer.decode(new_tokens, skip_special_tokens=False)
+
     last = len(new_tokens)
     while last and new_tokens[last - 1] in end_ids:
         last -= 1
@@ -189,6 +221,7 @@ def run_editor_session(
     max_result_bytes=4096,
     submission_tool=None,
     enable_thinking=False,
+    max_thinking_tokens=None,
     handoff_on_thinking_limit=False,
     submission_reserve=0,
     submission_evidence_tool=None,
@@ -253,6 +286,7 @@ def run_editor_session(
             raw, text, used = _generate_turn(
                 model, tokenizer, prompt, list(offered.values()), budget, remaining,
                 enable_thinking=thinking_now,
+                max_thinking_tokens=max_thinking_tokens,
             )
             tokens += used
             _log(generations, turn=turn, generated_tokens=used, total_generated_tokens=tokens,

@@ -104,6 +104,13 @@ class ObservationTools:
             for name, row in self.rows.items():
                 row["parent_pruned"] = self.parent.modules[name]["pruned"]
         self.norms = torch.load(self.observed / "activation_channel_l2.pt", map_location="cpu", weights_only=True)
+        extra_path = self.observed / "module_extra_stats.pt"
+        self.extra_stats = torch.load(extra_path, map_location="cpu", weights_only=True) if extra_path.is_file() else {}
+        for name, extra in self.extra_stats.items():
+            if name in self.rows:
+                for k, v in extra.items():
+                    if not isinstance(v, torch.Tensor):
+                        self.rows[name][k] = v
         calibration = _records(self.observed / "logs" / "observe.calibration.jsonl")[0]
         token_path = self.observed / "calibration_input_ids.pt"
         self.calibration_sha256 = sha256(token_path)
@@ -158,6 +165,12 @@ class ObservationTools:
                 self.get_module_stats, "Read weight samples and full-C4 input/output channel L2 summaries or channel values.",
                 {"module": module, "input_channels": channel_list, "output_channels": channel_list}, ("module",),
             ),
+            "summarize_all_modules": _tool(
+                self.summarize_all_modules,
+                "Summarize all 248 modules grouped by family/component and return the top/bottom modules ranked by a scalar metric "
+                "(e.g. wanda_50_recon_rel_err, wanda_outlier_ratio_5x, wanda_outlier_ratio_10x, input_cv, output_cv, weight_std).",
+                {"sort_by": {"type": "string"}, "top_k": {"type": "integer", "minimum": 1, "maximum": 5}},
+            ),
             "inspect": _tool(
                 inspect,
                 "Run a bounded CPU tensor calculation on one Linear. Supply Python statements ending in a return "
@@ -174,6 +187,63 @@ class ObservationTools:
         if not isinstance(module, str) or module not in self.rows:
             raise ValueError(f"Unknown observed Linear {module!r}. Use list_modules to find names.")
         return self.rows[module]
+
+    def summarize_all_modules(self, sort_by="wanda_50_recon_rel_err", top_k=4):
+        allowed = (
+            "wanda_50_recon_rel_err", "wanda_outlier_ratio_5x", "wanda_outlier_ratio_10x",
+            "input_cv", "output_cv", "input_max_over_mean", "weight_abs_mean", "weight_std",
+        )
+        if sort_by not in allowed:
+            raise ValueError(f"sort_by must be one of {allowed}.")
+        k = max(1, min(12, int(top_k)))
+        total_w = sum(int(r["weight_shape"][0]) * int(r["weight_shape"][1]) for r in self.rows.values())
+        by_family = {}
+        by_component = {}
+        ranked = []
+        for name, r in self.rows.items():
+            w_cnt = int(r["weight_shape"][0]) * int(r["weight_shape"][1])
+            fam = r.get("module_family", r.get("layer_type", "unknown"))
+            raw_comp = str(r.get('component', name.split('.')[-1]))
+            comp = raw_comp if '.' in raw_comp else f"{fam}.{raw_comp}"
+            val = float(r.get(sort_by, 0.0))
+            err = float(r.get("wanda_50_recon_rel_err", 0.0))
+            out5 = float(r.get("wanda_outlier_ratio_5x", 0.0))
+            ranked.append((val, name, r["block_index"], comp, w_cnt / total_w, err, out5))
+            for bucket, key in ((by_family, fam), (by_component, comp)):
+                entry = bucket.setdefault(key, {"count": 0, "weight_share": 0.0, "err_sum": 0.0, "out5_sum": 0.0, "cv_sum": 0.0})
+                entry["count"] += 1
+                entry["weight_share"] += w_cnt / total_w
+                entry["err_sum"] += err
+                entry["out5_sum"] += out5
+                entry["cv_sum"] += float(r.get("input_cv", 0.0))
+        def _fmt(bucket):
+            out = {}
+            for key, e in sorted(bucket.items()):
+                c = e["count"]
+                out[key] = {
+                    "count": c,
+                    "weight_share": round(e["weight_share"], 4),
+                    "avg_wanda50_recon_err": round(e["err_sum"] / c, 5),
+                    "avg_outlier_5x": round(e["out5_sum"] / c, 6),
+                    "avg_input_cv": round(e["cv_sum"] / c, 4),
+                }
+            return out
+        ranked.sort(key=lambda x: x[0], reverse=True)
+        def _row_dict(x):
+            short = x[1].replace("model.language_model.layers.", "L")
+            return {
+                "mod": short, "comp": x[3],
+                "w_share": round(x[4], 4), sort_by: round(x[0], 5),
+                "recon_err": round(x[5], 4), "out5x": round(x[6], 5),
+            }
+        return {
+            "total_modules": len(self.rows),
+            "sort_by": sort_by,
+            "by_family": _fmt(by_family),
+            "by_component": _fmt(by_component),
+            "highest": [_row_dict(x) for x in ranked[:k]],
+            "lowest": [_row_dict(x) for x in ranked[-k:]],
+        }
 
     def list_modules(self, block_index=None, name_contains=None, offset=0, limit=8):
         if block_index is not None and (type(block_index) is not int or not 0 <= block_index < self.report["block_count"]):
@@ -248,7 +318,7 @@ class ObservationTools:
             "module": module, "weight": weight, "captures": captures,
             "token_mask": torch.ones_like(ids, dtype=torch.bool),
             "metadata": {
-                **row, "input_l2": self.norms[module]["input"], "output_l2": self.norms[module]["output"],
+                **row, **self.extra_stats.get(module, {}), "input_l2": self.norms[module]["input"], "output_l2": self.norms[module]["output"],
                 "window_ids": windows, "replayed_tokens": ids.numel(),
             },
         }

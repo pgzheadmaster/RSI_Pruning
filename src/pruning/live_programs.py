@@ -80,6 +80,8 @@ class FrozenInputs(AllocationInformation):
         files = {self.index[name + ".weight"] for name in rows}
         self.readers = {file: stack.enter_context(safe_open(checkpoint / file, framework="pt", device="cpu")) for file in sorted(files)}
         self.norms = torch.load(observed / "activation_channel_l2.pt", map_location="cpu", weights_only=True)
+        extra_path = observed / "module_extra_stats.pt"
+        self.extra_stats = torch.load(extra_path, map_location="cpu", weights_only=True) if extra_path.is_file() else {}
         self.rows = rows
         self.normalize_p1 = config.get("normalize_p1_proposals", False)
         self.d1 = checked_function(config["importance"], "importance") if config.get("importance") else None
@@ -91,7 +93,11 @@ class FrozenInputs(AllocationInformation):
 
     def structure(self, module):
         row = self.rows[module]
-        return {**row, **super().structure(module), "input_l2": self.norms[module]["input"], "output_l2": self.norms[module]["output"]}
+        extra = dict(self.extra_stats.get(module, {}))
+        if "module_family" in extra and "component" in extra and "." not in str(extra["component"]):
+            extra["short_component"] = extra["component"]
+            extra["component"] = f"{extra['module_family']}.{extra['component']}"
+        return {**row, **super().structure(module), **extra, "input_l2": self.norms[module]["input"], "output_l2": self.norms[module]["output"]}
 
     def weight(self, module, selection=None):
         key = module + ".weight"

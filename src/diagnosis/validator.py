@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 import json
+import math
 import os
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from typing import Any
 import torch
 
 from .information import Information
+from .policy_ops import _OPS
 
 
 _API = {
@@ -34,9 +36,10 @@ _TORCH = set(
     tanh tensor topk var where zeros zeros_like""".split()
 )
 _LINALG = {"norm", "vector_norm", "solve", "svdvals"}
+_MATH = {"sqrt", "log", "log1p", "log2", "log10", "exp", "expm1", "fabs", "pow", "isfinite", "isnan", "ceil", "floor"}
 _TENSOR = set(
     """T abs amax amin argsort bool clamp clamp_max clamp_min clone contiguous
-    cpu cumsum detach diag diagonal dim double dtype exp expm1 expand expand_as flatten float gather get items keys values
+    cpu cumsum detach device diag diagonal dim double dtype exp expm1 expand expand_as flatten float gather get items keys values
     index_select indices isfinite item log log1p long max mean median min nan_to_num ndim
     norm numel permute pow quantile reshape reshape_as shape sigmoid sign size
     sort sqrt square squeeze std sum t tanh to tolist topk transpose unsqueeze var view""".split()
@@ -57,6 +60,10 @@ def _allowed_attribute(node: ast.Attribute) -> bool:
         return node.attr in _API
     if isinstance(owner, ast.Name) and owner.id == "torch":
         return node.attr in _TORCH or node.attr == "linalg"
+    if isinstance(owner, ast.Name) and owner.id == "ops":
+        return node.attr in _OPS
+    if isinstance(owner, ast.Name) and owner.id == "math":
+        return node.attr in _MATH
     if (
         isinstance(owner, ast.Attribute)
         and isinstance(owner.value, ast.Name)
@@ -71,7 +78,7 @@ class _PreloadedTorch(ast.NodeTransformer):
     def visit_Import(self, node: ast.Import):
         if len(node.names) == 1:
             entry = node.names[0]
-            if entry.name == 'torch' and entry.asname in (None, 'torch'):
+            if entry.name in ('torch', 'math') and entry.asname in (None, entry.name):
                 return ast.copy_location(ast.Pass(), node)
         return node
 
@@ -355,10 +362,14 @@ def _validate_groups(
 def _tensor_namespace(program):
     safe_torch = SimpleNamespace(**{name: getattr(torch, name) for name in _TORCH})
     safe_torch.linalg = SimpleNamespace(**{name: getattr(torch.linalg, name) for name in _LINALG})
+    safe_math = SimpleNamespace(**{name: getattr(math, name) for name in _MATH})
+    safe_ops = SimpleNamespace(**_OPS)
     namespace = {
         # Torch native operations can perform lazy internal imports.
         "__builtins__": {name: getattr(builtins, name) for name in _BUILTINS | {"__import__"}},
         "torch": safe_torch,
+        "math": safe_math,
+        "ops": safe_ops,
     }
     exec(program, namespace)
     return namespace
