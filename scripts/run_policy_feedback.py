@@ -1,12 +1,15 @@
-"""Stage-1 clean unified-policy feedback runner (mask-only, non-evolutionary) with GPU execution, drift diagnostics, and optional Gate eval."""
+"""Stage-1 clean unified-policy feedback runner (mask-only, non-evolutionary) with 2-axis normalized validation, observe cap, and Gate eval."""
 
 from __future__ import annotations
 
 import argparse
 from hashlib import sha256 as hash_bytes
 import math
+import os
 from pathlib import Path
+import subprocess
 from subprocess import TimeoutExpired
+import sys
 from time import perf_counter
 
 import torch
@@ -22,7 +25,9 @@ from pruning.packed import PackedParent
 from pruning.policy_evaluation import evaluate_policy, proxy_metrics
 
 
-MAX_TRIALS = 8
+MAX_TRIALS = 6
+MAX_OBSERVE_CALLS = 6
+GUARDRAIL_TOL = 1.01
 SESSION = {
     "enable_thinking": True, "max_thinking_tokens": 1536, "max_new_tokens": 3584,
     "max_generated_tokens": 36000, "max_turns": 32, "max_tool_calls": 48, "timeout_seconds": 5400,
@@ -40,11 +45,7 @@ def _module_family(name: str) -> str:
 
 
 def _summarize_sparsity_and_drift(rates: dict[str, float], modules_cfg: dict, block_drift: list[dict] | None) -> dict:
-    fam_w = {}
-    fam_p = {}
-    block_w = {}
-    block_p = {}
-    block_type = {}
+    fam_w, fam_p, block_w, block_p, block_type = {}, {}, {}, {}, {}
     for name, r in rates.items():
         info = modules_cfg[name]
         wc = info["weight_count"]
@@ -61,95 +62,127 @@ def _summarize_sparsity_and_drift(rates: dict[str, float], modules_cfg: dict, bl
     if block_drift:
         enriched = []
         prev_l2 = 0.0
+        sa_drifts, la_drifts = [], []
         for item in block_drift:
             b = item["block"]
             cur_l2 = item["rel_l2_drift"]
+            ltype = block_type.get(b, "unknown")
+            if ltype == "full_attention":
+                sa_drifts.append(cur_l2)
+            else:
+                la_drifts.append(cur_l2)
             enriched.append({
                 "block": b,
-                "layer_type": block_type.get(b, "unknown"),
+                "layer_type": ltype,
                 "avg_sparsity": round(block_p.get(b, 0.0) / max(1, block_w.get(b, 1)), 4),
                 "rel_l2_drift": cur_l2,
                 "delta_rel_l2_drift": round(cur_l2 - prev_l2, 6),
-                "cos_sim": item["cos_sim"],
             })
             prev_l2 = cur_l2
         by_delta = sorted(enriched, key=lambda x: x["delta_rel_l2_drift"], reverse=True)
         out["top3_drift_blocks"] = by_delta[:3]
         out["lowest3_drift_blocks"] = by_delta[-3:]
+        if sa_drifts:
+            out["self_attn_avg_block_drift"] = round(sum(sa_drifts) / len(sa_drifts), 6)
+        if la_drifts:
+            out["linear_attn_avg_block_drift"] = round(sum(la_drifts) / len(la_drifts), 6)
     return out
 
 
-def prompt(source, reference, config, max_trials):
+def _cap_observation_tools(obs_tools: dict, max_calls: int) -> dict:
+    """Cap total read-only observation calls so the editor moves promptly into eval_policy_fast."""
+    counter = {"n": 0}
+    wrapped = {}
+    for name, (schema, fn) in obs_tools.items():
+        def make_wrapped(orig_fn):
+            def inner(**kwargs):
+                if counter["n"] >= max_calls:
+                    raise ValueError(
+                        f"Observation budget ({max_calls} calls) reached. "
+                        "You have enough information—call eval_policy_fast with a complete policy now."
+                    )
+                counter["n"] += 1
+                res = orig_fn(**kwargs)
+                if isinstance(res, dict):
+                    res = {**res, "observe_calls_remaining": max_calls - counter["n"]}
+                return res
+            return inner
+        wrapped[name] = (schema, make_wrapped(fn))
+    return wrapped
+
+
+def prompt(source, anchor, config, max_trials):
     low, high = config["bounds"]
     return f"""Design a complete unstructured pruning policy (mask-only, no weight value updates) for the observed 25%-sparse Ornith parent.
 The target is 50% cumulative sparsity. Every trial starts from the same 25%-sparse parent.
 The Harness projects proposed cumulative module sparsities to the exact global target within bounds [{low}, {high}],
 respects the parent mask monotonically, and removes the lowest scoring live weights in each group.
 
-Reference baseline — Uniform Row-wise Wanda:
-  KL vs 25% parent = {reference['relative_kl']:.8f}
-  Proxy PPL        = {reference['ppl']:.8f}
-(Both metrics are lower-is-better on the same fixed held-out C4 proxy panel.)
+=== Objective & Anti-Collapse Validation (Anchored to Uniform Row-wise Wanda = 1.0000) ===
+Every policy is evaluated on the same fixed held-out unlabeled C4 proxy panel along TWO orthogonal axes:
+  1. Output Distribution Fidelity (`sym_kl` = 0.5 * (forward_KL + reverse_KL)):
+     Balances fluency (forward KL / PPL) and mode fidelity (reverse KL, penalizing overconfident wrong predictions).
+  2. Internal Representation Fidelity (`hidden_drift` = final block relative L2 drift vs 25% parent):
+     Prevents distorting internal attention/hidden geometry just to hack raw PPL.
+
+Primary score (LOWER IS BETTER; Uniform Row-wise Wanda = 1.0000):
+  score_vs_wanda = 0.5 * (sym_kl / wanda_sym_kl) + 0.5 * (hidden_drift / wanda_hidden_drift)
+
+Guardrail (`guardrail_pass` must be True to count as a clean win):
+  Neither `ppl`, `sym_kl`, nor `hidden_drift` may regress by more than +1% vs Wanda (ratio <= 1.01).
+
+Wanda Reference Anchor:
+  score_vs_wanda = 1.000000
+  sym_kl         = {anchor['sym_kl']:.6f}  (fwd_kl={anchor['relative_kl']:.6f}, rev_kl={anchor['reverse_kl']:.6f})
+  proxy_ppl      = {anchor['ppl']:.6f}
+  hidden_drift   = {anchor['final_hidden_rel_l2']:.6f}
+
 Reference program:
 ```python
 {source.strip()}
 ```
 
-=== Available Observation Tools ===
-- `summarize_all_modules(sort_by=..., top_k=...)`: ONE-CALL overview of all 248 modules grouped by family
-  (`linear_attn`, `self_attn`, `mlp`) and component (`linear_attn.in_proj_a`, `linear_attn.in_proj_qkv`, `self_attn.q_proj`, `mlp.down_proj`, etc.),
-  plus top/bottom modules by `wanda_50_recon_rel_err`, `wanda_outlier_ratio_5x`, `wanda_outlier_ratio_10x`,
-  `input_cv`, `output_cv`, or `weight_std`. Call this first!
-- `list_modules`, `get_module_stats`, `inspect`: inspect specific modules when needed.
+=== Available Observation Tools (Max {MAX_OBSERVE_CALLS} calls total) ===
+- `summarize_all_modules(sort_by=..., top_k=4)`: ONE-CALL overview of all 248 modules grouped by family
+  (`linear_attn`, `self_attn`, `mlp`) and component (`linear_attn.in_proj_a`, `linear_attn.in_proj_qkv`,
+  `self_attn.q_proj`, `mlp.down_proj`, etc.), plus top/bottom modules by `wanda_50_recon_rel_err`,
+  `wanda_outlier_ratio_5x`, `wanda_outlier_ratio_10x`, `input_cv`, `output_cv`, or `weight_std`. Call this first!
+- `list_modules`, `get_module_stats`, `inspect`: inspect specific modules if needed (keep total observations <= {MAX_OBSERVE_CALLS}).
 
 === Available Policy API & Low-Barrier `ops` Primitives ===
-Inside `policy.py`, `torch`, `math`, and `ops` are preloaded (do not use `print`, `isinstance`, or `try/except`).
+Inside `policy.py`, `torch`, `math`, and `ops` are preloaded (no `print`, `isinstance`, or `try/except`).
 `W = api.weight(module)` has shape `[out_features, in_features]`. `api.parent_mask(module)` is boolean keep mask.
 `info = api.structure(module)` provides:
 - Channel vectors: `input_l2` [in], `output_l2` [out], `input_l1` [in], `input_max` [in], `input_std` [in],
   `weight_row_l1` [out], `weight_col_l1` [in]
 - Fast module scalars (usable inside `allocate_sparsity` without loading weights):
-  `module_family` ('linear_attn'/'self_attn'/'mlp'), `component` (exact 'family.name' matching summarize_all_modules, e.g. 'mlp.up_proj'), `block_index` (0..31), `layer_type`,
-  `weight_shape`, `weight_count`, `parent_pruned`, `parent_sparsity`,
+  `module_family` ('linear_attn'/'self_attn'/'mlp'), `component` (exact 'family.name' matching summarize_all_modules, e.g. 'mlp.up_proj'),
+  `block_index` (0..31), `layer_type`, `weight_shape`, `weight_count`, `parent_pruned`, `parent_sparsity`,
   `input_cv`, `output_cv`, `input_max_over_mean`, `wanda_outlier_ratio_5x`, `wanda_outlier_ratio_10x`,
   `weight_abs_mean`, `weight_std`, `wanda_50_recon_rel_err`
 
-Shape-safe `ops` helpers (prevent broadcast errors and sign inversions):
-- `ops.scale_cols(M, vec)`: scales columns of `[out, in]` by `[in]` vector
-- `ops.scale_rows(M, vec)`: scales rows of `[out, in]` by `[out]` vector
-- `ops.row_normalize(M, eps=1e-8)` / `ops.col_normalize(M, eps=1e-8)`: L1 row/col normalization
+Shape-safe `ops` helpers:
+- `ops.scale_cols(M, vec)` / `ops.scale_rows(M, vec)`: shape-checked column/row scaling
+- `ops.row_normalize(M, eps=1e-8)` / `ops.col_normalize(M, eps=1e-8)`: L1 row/col relative normalization
 - `ops.zscore_dict(d)` / `ops.rank_dict(d)`: normalize a `{{module: scalar}}` dict
-- `ops.allocate_from_sensitivity(modules, sens_dict, target_sparsity, strength=0.06, lower={low}, upper={high}, use_rank=False)`:
+- `ops.allocate_from_sensitivity(modules, sens_dict, target_sparsity, strength=0.04, lower={low}, upper={high}, use_rank=False)`:
   maps HIGHER sensitivity -> LOWER sparsity (protects fragile modules) and LOWER sensitivity -> HIGHER sparsity.
 
-=== Crucial Guidance to Avoid Wasted Trials ===
-1. Three independent levers exist:
-   (a) `allocate_sparsity`: non-uniform cross-layer & cross-family sparsity allocation (often the BIGGEST gain over uniform Wanda!).
-   (b) `score_weights`: weight importance formula (e.g., combining weight magnitude, relative row/col importance, input norms/std/max).
-   (c) `get_grouping`: `'rowwise'`, `'columnwise'`, `'global'`, or disjoint slice dicts.
-2. IMPORTANT INVARIANCE FACT: Under `'rowwise'` grouping, multiplying or dividing a score matrix by any positive row-only
-   vector (like `output_l2`) does NOT change the within-row ranking! Do NOT waste trials on row-scaling variants of Wanda.
-   Check `mask_diff_rate_vs_wanda` in feedback to verify your change actually altered the mask.
-3. Use `top5_drift_blocks`, `lowest5_drift_blocks`, and `family_avg_sparsity` from `eval_policy_fast` feedback to diagnose
-   which blocks/families suffer the most output drift and refine your allocation and scoring iteratively.
-
-=== Workflow ===
-1. Call `summarize_all_modules` to understand the 248 modules' sensitivity, outliers, and hybrid architecture.
-2. You have up to {max_trials} full `eval_policy_fast` trials. Test concrete, distinct hypotheses across BOTH
-   non-uniform cross-layer allocation (`allocate_sparsity`) and importance scoring (`score_weights`), iterating based on
-   measured KL, proxy PPL, `mask_diff_rate_vs_wanda`, and `top5_drift_blocks`.
-3. Keep each turn's reasoning concise (1-2 focused paragraphs) before emitting your tool call.
-4. Finish by calling `submit_policy(policy_id, reason)` in its own turn to select your best measured policy (or `'wanda'` if none beat it).
+=== Key Guidance ===
+1. Explore genuinely distinct levers across up to {max_trials} `eval_policy_fast` trials:
+   - `score_weights`: try relative row/col weight importance (e.g. combining `ops.row_normalize(W.abs())` + `ops.col_normalize(W.abs())` with input activation norms), or activation exponent tuning (`input_l2.pow(alpha)`), or combining `input_l2` with `input_max`/`input_std`.
+   - `allocate_sparsity`: balance BOTH output distribution (`sym_kl`) AND internal representation (`hidden_drift`) — consider block depth (`block_index`, e.g. early/late blocks), outlier ratio (`wanda_outlier_ratio_5x`), and hybrid component roles (note `self_attn` and `in_proj_a/b` have tiny parameter share, so protecting them costs very little MLP budget!).
+   - `get_grouping`: `'rowwise'`, `'columnwise'`, `'global'`, or disjoint slice dicts.
+2. INVARIANCE WARNING: Under `'rowwise'` grouping, multiplying/dividing a score matrix by any positive row-only
+   vector (like `output_l2`) does NOT change rowwise ranking. Check `mask_diff_rate_vs_wanda` to confirm real changes.
+3. Keep each turn's reasoning concise (1-2 focused paragraphs) before calling a tool.
+4. Finish by calling `submit_policy(policy_id, reason)` in its own turn to pick your best guardrail-passing policy
+   with the lowest `score_vs_wanda` (or `'wanda'` if no measured trial beats 1.0000 cleanly).
 """
 
 
-def deltas(scores, previous):
-    return {metric: round(scores[metric] - previous[metric], 8) for metric in ("relative_kl", "ppl")}
-
-
-def session_tools(target, parent, tokens, teacher, parent_blocks, reference_mask, config, output, report, worker_device, max_trials):
+def session_tools(target, parent, tokens, teacher, parent_blocks, reference_mask, anchor, config, output, report, worker_device, max_trials):
     trials = report["trials"]
-    reference = report["reference"]
     prev_mask_holder = {"path": None}
 
     def eval_policy_fast(code, hypothesis=""):
@@ -203,7 +236,6 @@ def session_tools(target, parent, tokens, teacher, parent_blocks, reference_mask
                 (folder / "candidate" / filename).unlink(missing_ok=True)
             raise RuntimeError(f"{policy_id}: evaluation failed: {error}") from error
         finally:
-            # Release previous trial's mask to stay within disk budget, keep only current for next diff
             if prev_mask_holder["path"]:
                 prev_dir = Path(prev_mask_holder["path"]).parent
                 for filename in ("masks.partial.bin", "masks.bin"):
@@ -217,38 +249,54 @@ def session_tools(target, parent, tokens, teacher, parent_blocks, reference_mask
 
         execution = measured["execution"]
         scores = measured["scores"]
-        previous = next((item["feedback"] for item in reversed(trials[:-1]) if item["status"] == "measured"), None)
+        sym_ratio = scores["sym_kl"] / anchor["sym_kl"]
+        drift_ratio = scores["final_hidden_rel_l2"] / anchor["final_hidden_rel_l2"]
+        ppl_ratio = scores["ppl"] / anchor["ppl"]
+        score_vs_wanda = 0.5 * sym_ratio + 0.5 * drift_ratio
+        guardrail_pass = (ppl_ratio <= GUARDRAIL_TOL) and (sym_ratio <= GUARDRAIL_TOL) and (drift_ratio <= GUARDRAIL_TOL)
+
         matches = [item["policy_id"] for item in trials[:-1] if item.get("mask_sha256") == execution["mask_sha256"]]
-        if execution["mask_sha256"] == reference["mask_sha256"]:
+        if execution["mask_sha256"] == anchor["mask_sha256"]:
             matches.insert(0, "wanda")
         rates = execution["executed_sparsities"]
         diag = _summarize_sparsity_and_drift(rates, config["modules"], scores.get("block_drift"))
 
         diff_w = measured.get("diff_vs_wanda") or {}
-        diff_p = measured.get("diff_vs_prev") or {}
         diff_rate_w = round(float(diff_w.get("diff_rate", -1.0)), 6)
         feedback = {
             "policy_id": policy_id,
-            "relative_kl": round(scores["relative_kl"], 8),
-            "ppl": round(scores["ppl"], 8),
-            "delta_vs_wanda": deltas(scores, reference),
-            "previous_trial": previous["policy_id"] if previous else None,
-            "delta_vs_previous_trial": deltas(scores, previous) if previous else None,
+            "score_vs_wanda": round(score_vs_wanda, 6),
+            "guardrail_pass": guardrail_pass,
+            "sym_kl_ratio": round(sym_ratio, 6),
+            "hidden_drift_ratio": round(drift_ratio, 6),
+            "ppl_ratio": round(ppl_ratio, 6),
+            "sym_kl": round(scores["sym_kl"], 6),
+            "forward_kl": round(scores["relative_kl"], 6),
+            "reverse_kl": round(scores["reverse_kl"], 6),
+            "ppl": round(scores["ppl"], 5),
+            "final_hidden_rel_l2": round(scores["final_hidden_rel_l2"], 6),
             "mask_diff_rate_vs_wanda": diff_rate_w,
-            "mask_diff_rate_vs_prev": round(float(diff_p["diff_rate"]), 6) if "diff_rate" in diff_p else None,
             "same_mask_as": matches,
             "trials_remaining": max_trials - len(trials),
-            "executed_sparsity_range": [round(min(rates.values()), 5), round(max(rates.values()), 5)],
+            "executed_sparsity_range": [round(min(rates.values()), 4), round(max(rates.values()), 4)],
             "module_counts_at_bounds": [len(execution["at_lower_bound"]), len(execution["at_upper_bound"])],
             "modules_with_non_rowwise_grouping": len(execution["groups"]["changed_modules"]),
             **diag,
         }
+        notes = []
         if 0.0 <= diff_rate_w < 0.002:
-            feedback["diagnostic_note"] = (
-                "WARNING: Near-identical mask to Wanda (<0.2% weights differ). "
-                "Scaling rows by a row-only scalar (e.g. output_l2) does not change rowwise ordering. "
-                "Try non-uniform allocate_sparsity or a genuinely distinct scoring/grouping rule."
-            )
+            notes.append("Near-identical mask to Wanda (<0.2% weights differ). Try genuine scoring or non-uniform allocation.")
+        if not guardrail_pass:
+            bad = []
+            if ppl_ratio > GUARDRAIL_TOL:
+                bad.append(f"ppl +{(ppl_ratio - 1)*100:.2f}%")
+            if sym_ratio > GUARDRAIL_TOL:
+                bad.append(f"sym_kl +{(sym_ratio - 1)*100:.2f}%")
+            if drift_ratio > GUARDRAIL_TOL:
+                bad.append(f"hidden_drift +{(drift_ratio - 1)*100:.2f}%")
+            notes.append("GUARDRAIL FAILED (" + ", ".join(bad) + " vs Wanda). Rebalance before pushing further.")
+        if notes:
+            feedback["diagnostic_note"] = " ".join(notes)
 
         write_json(folder / "measurement.json", {**measured, "mask_storage": "released_after_next_trial"})
         trial.update(
@@ -257,8 +305,9 @@ def session_tools(target, parent, tokens, teacher, parent_blocks, reference_mask
         )
         write_json(output / "summary.json", report)
         print(
-            f"{policy_id}: KL={scores['relative_kl']:.6f} (dWanda={feedback['delta_vs_wanda']['relative_kl']:+.6f}) "
-            f"PPL={scores['ppl']:.5f} diffWanda={diff_rate_w:.4f} time={measured['seconds']['total']:.1f}s",
+            f"{policy_id}: score={score_vs_wanda:.5f} pass={guardrail_pass} "
+            f"(sym_r={sym_ratio:.4f}, drift_r={drift_ratio:.4f}, ppl={scores['ppl']:.4f}) "
+            f"diffW={diff_rate_w:.4f} time={measured['seconds']['total']:.1f}s",
             flush=True,
         )
         return feedback
@@ -269,7 +318,6 @@ def session_tools(target, parent, tokens, teacher, parent_blocks, reference_mask
             raise ValueError("Measure a complete policy with eval_policy_fast before making a selection.")
         if policy_id not in ids | {"wanda"}:
             raise ValueError("Use a measured policy ID: " + ", ".join(sorted(ids | {"wanda"})))
-        # Clean up last remaining trial mask once session ends
         if prev_mask_holder["path"]:
             prev_dir = Path(prev_mask_holder["path"]).parent
             for filename in ("masks.partial.bin", "masks.bin"):
@@ -280,7 +328,7 @@ def session_tools(target, parent, tokens, teacher, parent_blocks, reference_mask
     return {
         "eval_policy_fast": _tool(
             eval_policy_fast,
-            "Measure one complete policy's full-model KL, proxy PPL, mask diff vs Wanda, and per-block output drift.",
+            "Measure one complete policy's normalized score_vs_wanda (sym_kl + hidden_drift), guardrail_pass, mask diff, and block drift.",
             {"code": {"type": "string"}, "hypothesis": {"type": "string"}}, ("code",),
         ),
         "submit_policy": _tool(
@@ -305,14 +353,12 @@ def _run_final_gate_eval(target, tokenizer, parent, config, output, selected_id,
     results = {}
 
     if selected_id != "wanda":
-        sel_folder = output / selected_id
-        sel_policy = sel_folder / "policy.py"
+        sel_policy = output / selected_id / "policy.py"
         rebuild_dir = output / "final_selected_mask"
         rebuild_dir.mkdir(exist_ok=True)
         print(f"Rebuilding winning policy {selected_id} mask for final Gate evaluation...", flush=True)
         cfg_path = rebuild_dir / "execution_input.json"
         write_json(cfg_path, {**config, "policy": str(sel_policy)})
-        import os, subprocess, sys
         env = {**os.environ, "OMP_NUM_THREADS": "4"}
         with (rebuild_dir / "worker.log").open("w", encoding="utf-8") as log:
             proc = subprocess.run(
@@ -326,7 +372,6 @@ def _run_final_gate_eval(target, tokenizer, parent, config, output, selected_id,
         print(f"Scoring winning policy {selected_id} on Gate (WikiText2 + 4 tasks)...", flush=True)
         with temporary_masks(weights, win_mask, parent=parent):
             results["selected"] = {"policy_id": selected_id, "mask_sha256": win_mask.digest, **scorer.score()}
-        # Release mask binary after scoring to save disk
         (rebuild_dir / "candidate" / "masks.bin").unlink(missing_ok=True)
     else:
         results["selected"] = {"policy_id": "wanda", "note": "Same as reference"}
@@ -350,7 +395,7 @@ def run(args):
     previous = read_json(args.feedback / "summary.json")
     parent = PackedParent(config["parent_mask_manifest"], verify=True)
     ref_manifest = Path(archived["execution"]["mask_manifest"])
-    reference_mask = PackedParent(ref_manifest, verify=True) if ref_manifest.is_file() else None
+    reference_mask = PackedParent(ref_manifest, verify=True)
     proxy_file = args.feedback / "proxy_input_ids.pt"
     proxy_digest = sha256(proxy_file)
     weights_total = sum(module["weight_count"] for module in config["modules"].values())
@@ -364,16 +409,15 @@ def run(args):
         raise ValueError("The archived reference, feedback panel and 25% parent must match.")
 
     tokens = torch.load(proxy_file, map_location="cpu", weights_only=True)
-    reference = {**archived["scores"], "mask_sha256": archived["execution"]["mask_sha256"]}
     max_trials = args.max_trials
     report = {
         "editor": args.editor, "target_pruned": config["target_pruned"], "parent_mask_sha256": parent.digest,
-        "module_count": len(config["modules"]), "bounds": config["bounds"], "reference": reference,
+        "module_count": len(config["modules"]), "bounds": config["bounds"],
         "proxy_token_sha256": proxy_digest, "observe": config["observed"],
-        "trial_budget": max_trials, "editor_budget": SESSION, "status": "preparing", "trials": [],
+        "trial_budget": max_trials, "observe_budget": MAX_OBSERVE_CALLS,
+        "guardrail_tol": GUARDRAIL_TOL, "editor_budget": SESSION, "status": "preparing", "trials": [],
     }
     write_json(output / "summary.json", report)
-    (output / "task.txt").write_text(prompt(source, reference, config, max_trials), encoding="utf-8")
     (output / "wanda.py").write_text(source, encoding="utf-8")
 
     try:
@@ -392,6 +436,15 @@ def run(args):
         if not math.isclose(parent_scores["ppl"], archived["parent_scores"]["ppl"], abs_tol=1e-4):
             raise ValueError("The unmodified parent does not reproduce its archived proxy PPL.")
 
+        # Measure exact Wanda reference anchor on the same tokens & parent_blocks (~12s)
+        weights = {name: target.get_submodule(name).weight for name in parent.modules}
+        with temporary_masks(weights, reference_mask, parent=parent):
+            wanda_scores, _ = proxy_metrics(target, tokens, teacher, parent_blocks=parent_blocks)
+        anchor = {**wanda_scores, "mask_sha256": reference_mask.digest}
+        anchor.pop("block_drift", None)
+        report["reference"] = anchor
+        (output / "task.txt").write_text(prompt(source, anchor, config, max_trials), encoding="utf-8")
+
         editor = target if args.editor == "sparse" else _load_model(checkpoint, args.editor_device or args.device)[0]
         report.update(
             status="editing", parent_scores=parent_scores,
@@ -399,17 +452,23 @@ def run(args):
             preparation_seconds=perf_counter() - start,
         )
         write_json(output / "summary.json", report)
-        print(f"{args.editor} editor ready (GPU worker={args.worker_device or args.device}). Parent proxy PPL={parent_scores['ppl']:.6f}", flush=True)
+        print(
+            f"{args.editor} editor ready. Wanda anchor: sym_kl={anchor['sym_kl']:.6f} "
+            f"(fwd={anchor['relative_kl']:.6f}, rev={anchor['reverse_kl']:.6f}) "
+            f"ppl={anchor['ppl']:.5f} hidden_drift={anchor['final_hidden_rel_l2']:.6f}",
+            flush=True,
+        )
 
         w_dev = args.worker_device or args.device
+        capped_obs = _cap_observation_tools(observed.tools(), MAX_OBSERVE_CALLS)
         tools = {
-            **observed.tools(),
-            **session_tools(target, parent, tokens, teacher, parent_blocks, reference_mask, config, output, report, w_dev, max_trials),
+            **capped_obs,
+            **session_tools(target, parent, tokens, teacher, parent_blocks, reference_mask, anchor, config, output, report, w_dev, max_trials),
         }
         report["selection"] = run_editor_session(
             editor, tokenizer, [{"role": "user", "content": (output / "task.txt").read_text(encoding="utf-8")}],
             tools, reject_text, output, submission_tool="submit_policy",
-            submission_reminder="Choose one measured policy with submit_policy and give its measured rationale.",
+            submission_reminder="Choose one guardrail-passing measured policy with submit_policy (or 'wanda') and give its rationale.",
             **SESSION,
         )
 

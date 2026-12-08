@@ -1,4 +1,4 @@
-"""Evaluate a complete policy against its frozen parent on one proxy panel with drift & mask-diff diagnostics."""
+"""Evaluate a complete policy against its frozen parent on one proxy panel with symmetric-KL, drift & mask-diff diagnostics."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def _find_blocks(model):
 
 @torch.inference_mode()
 def proxy_metrics(model, tokens, teacher=None, *, drift_windows: int = 4, parent_blocks=None):
-    """Compute full-vocab KL & proxy PPL, plus optional per-block output drift on the first drift_windows sequences."""
+    """Compute forward KL, reverse KL, symmetric KL, proxy PPL, and per-block output drift."""
     device = model.get_input_embeddings().weight.device
     _, blocks = _find_blocks(model)
     n_blocks = len(blocks)
@@ -53,7 +53,7 @@ def proxy_metrics(model, tokens, teacher=None, *, drift_windows: int = 4, parent
     drift_dot = [0.0] * n_blocks
     drift_cand_sq = [0.0] * n_blocks
 
-    cache, nll, kl = [], [], []
+    cache, nll, fwd_kl, rev_kl = [], [], [], []
     for i, row in enumerate(tokens.to(device)):
         labels = row[1:]
         use_hooks = (i < drift_windows) and (capture_parent_blocks or measure_drift)
@@ -95,16 +95,27 @@ def proxy_metrics(model, tokens, teacher=None, *, drift_windows: int = 4, parent
                 cached.append(logp.cpu())
             else:
                 reference = parent[start:stop].to(device)
-                kl.append((reference.exp() * (reference - logp)).sum(dim=-1).sum(dtype=torch.float64).item())
+                fwd_kl.append((reference.exp() * (reference - logp)).sum(dim=-1).sum(dtype=torch.float64).item())
+                rev_kl.append((logp.exp() * (logp - reference)).sum(dim=-1).sum(dtype=torch.float64).item())
         if parent is None:
             cache.append(torch.cat(cached))
 
     count = tokens.shape[0] * (tokens.shape[1] - 1)
-    mean_nll, relative_kl = math.fsum(nll) / count, math.fsum(kl) / count
-    if not math.isfinite(mean_nll) or not math.isfinite(relative_kl) or relative_kl < -1e-6:
+    mean_nll = math.fsum(nll) / count
+    relative_kl = math.fsum(fwd_kl) / count
+    reverse_kl = math.fsum(rev_kl) / count
+    sym_kl = 0.5 * (relative_kl + reverse_kl)
+    if not all(math.isfinite(x) for x in (mean_nll, relative_kl, reverse_kl)) or relative_kl < -1e-6 or reverse_kl < -1e-6:
         raise ValueError("Invalid proxy language modeling score.")
 
-    result = {"tokens": count, "mean_nll": mean_nll, "ppl": math.exp(mean_nll), "relative_kl": relative_kl}
+    result = {
+        "tokens": count,
+        "mean_nll": mean_nll,
+        "ppl": math.exp(mean_nll),
+        "relative_kl": relative_kl,
+        "reverse_kl": reverse_kl,
+        "sym_kl": sym_kl,
+    }
     if measure_drift:
         block_drift = []
         for idx in range(n_blocks):
@@ -112,6 +123,8 @@ def proxy_metrics(model, tokens, teacher=None, *, drift_windows: int = 4, parent
             cos = drift_dot[idx] / max(math.sqrt(drift_den[idx] * drift_cand_sq[idx]), 1e-12)
             block_drift.append({"block": idx, "rel_l2_drift": round(rel_l2, 6), "cos_sim": round(cos, 6)})
         result["block_drift"] = block_drift
+        result["final_hidden_rel_l2"] = block_drift[-1]["rel_l2_drift"]
+        result["final_hidden_cos"] = block_drift[-1]["cos_sim"]
 
     if capture_parent_blocks:
         return result, cache, captured_blocks
@@ -124,13 +137,10 @@ def _gpu_weight_digest(weights: dict[str, torch.Tensor]) -> str:
     for name, weight in weights.items():
         digest.update(name.encode())
         raw = weight.detach().contiguous().view(torch.uint16).reshape(-1)
-        # Compute deterministic 64-bit exact integer summaries on GPU
         n = raw.numel()
         s1 = int(raw.sum(dtype=torch.int64).item())
-        # Split into 4 strided buckets to catch swaps/transpositions
         s2 = int(raw[::4].sum(dtype=torch.int64).item())
         s3 = int(raw[1::4].sum(dtype=torch.int64).item())
-        # Polynomial-like weighted checksum on first/last/strided positions
         raw_sq = (raw.to(torch.int64) * raw.to(torch.int64)).sum(dtype=torch.int64).item()
         digest.update(f"{n}:{s1}:{s2}:{s3}:{int(raw_sq)}".encode())
     return digest.hexdigest()
@@ -153,10 +163,8 @@ def compute_mask_diff(mask_a: PackedParent, mask_b: PackedParent, parent: Packed
         if parent is not None:
             mp = parent.modules[name]
             p_bytes = parent.bits[mp["offset"]:mp["offset"] + mp["bytes"]]
-            # Newly pruned = parent keep (1) & child pruned (0) = p & ~child
             na = np.bitwise_and(p_bytes, np.bitwise_not(a_bytes))
             nb = np.bitwise_and(p_bytes, np.bitwise_not(b_bytes))
-            # Mask out padding bits in last byte if needed
             rem_bits = w_cnt % 8
             if rem_bits:
                 pad_mask = np.uint8((1 << rem_bits) - 1)
@@ -167,10 +175,7 @@ def compute_mask_diff(mask_a: PackedParent, mask_b: PackedParent, parent: Packed
             newly_union += int(_POPCOUNT_LUT[np.bitwise_or(na, nb)].sum())
             newly_inter += int(_POPCOUNT_LUT[np.bitwise_and(na, nb)].sum())
 
-    out = {
-        "diff_weights": diff_weights,
-        "diff_rate": diff_weights / max(1, total_weights),
-    }
+    out = {"diff_weights": diff_weights, "diff_rate": diff_weights / max(1, total_weights)}
     if parent is not None and newly_union > 0:
         out["newly_pruned_jaccard"] = newly_inter / newly_union
     return out
