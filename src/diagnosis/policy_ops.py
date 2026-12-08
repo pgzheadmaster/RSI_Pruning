@@ -94,8 +94,8 @@ def allocate_from_sensitivity(
     sensitivity: Mapping[str, float],
     target_sparsity: float,
     strength: float = 0.06,
-    lower: float = 0.4,
-    upper: float = 0.6,
+    lower: float | None = None,
+    upper: float | None = None,
     use_rank: bool = False,
 ) -> dict[str, float]:
     """Map sensitivity scores to proposed cumulative sparsities.
@@ -111,7 +111,8 @@ def allocate_from_sensitivity(
     norm = rank_dict(subset) if use_rank else zscore_dict(subset, clip=2.0)
     target = float(target_sparsity)
     amp = float(strength)
-    lo, hi = float(lower), float(upper)
+    lo = max(0.0, target - 0.15) if lower is None else float(lower)
+    hi = min(0.95, target + 0.15) if upper is None else float(upper)
     return {m: max(lo, min(hi, target - amp * norm[m])) for m in names}
 
 

@@ -29,10 +29,10 @@ def _parse_module_meta(name: str) -> tuple[str, str]:
     return family, component
 
 
-def _rowwise_wanda_50_mask(weight: torch.Tensor, input_l2: torch.Tensor, parent_keep: torch.Tensor | None) -> torch.Tensor:
-    """Fast GPU rowwise Wanda mask to 50% cumulative sparsity for local sensitivity probe."""
+def _rowwise_wanda_50_mask(weight: torch.Tensor, input_l2: torch.Tensor, parent_keep: torch.Tensor | None, target_sparsity: float = 0.5) -> torch.Tensor:
+    """Fast GPU rowwise Wanda mask to target cumulative sparsity for local sensitivity probe."""
     rows, cols = weight.shape
-    target_pruned = weight.numel() // 2
+    target_pruned = round(weight.numel() * float(target_sparsity))
     scores = weight.float().abs() * input_l2.to(device=weight.device, dtype=torch.float32).unsqueeze(0)
     if parent_keep is not None:
         live = parent_keep.to(device=weight.device)
@@ -70,7 +70,7 @@ def _rowwise_wanda_50_mask(weight: torch.Tensor, input_l2: torch.Tensor, parent_
 
 
 @torch.inference_mode()
-def enrich(observed_dir: Path, *, device: str = "cuda:0", probe_windows: int = 16, probe_seq_len: int = 512) -> Path:
+def enrich(observed_dir: Path, *, device: str = "cuda:0", probe_windows: int = 16, probe_seq_len: int = 512, target_sparsity: float = 0.5) -> Path:
     start = perf_counter()
     observed_dir = observed_dir.resolve(strict=True)
     report = json.loads((observed_dir / "observe_report.json").read_text(encoding="utf-8"))
@@ -97,7 +97,7 @@ def enrich(observed_dir: Path, *, device: str = "cuda:0", probe_windows: int = 1
         pkeep = parent.keep(name).to(device=w.device) if parent is not None else None
         in_l2 = norms[name]["input"].to(device=w.device, dtype=torch.float32)
         out_l2 = norms[name]["output"].to(device=w.device, dtype=torch.float32)
-        wanda_masks[name] = _rowwise_wanda_50_mask(w, in_l2, pkeep).cpu()
+        wanda_masks[name] = _rowwise_wanda_50_mask(w, in_l2, pkeep, target_sparsity=target_sparsity).cpu()
 
         w_abs = w.float().abs()
         live_mask = pkeep if pkeep is not None else torch.ones_like(w, dtype=torch.bool)
@@ -184,6 +184,7 @@ def enrich(observed_dir: Path, *, device: str = "cuda:0", probe_windows: int = 1
             "weight_abs_mean": st["weight_abs_mean"],
             "weight_std": st["weight_std"],
             "wanda_50_recon_rel_err": float(recon_rel),
+            "wanda_target_recon_rel_err": float(recon_rel),
             "input_l1": in_l1,
             "input_max": in_max,
             "input_std": in_std,
@@ -212,8 +213,9 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--probe-windows", type=int, default=16)
     parser.add_argument("--probe-seq-len", type=int, default=512)
+    parser.add_argument("--target-sparsity", type=float, default=0.5)
     args = parser.parse_args()
-    enrich(args.observed, device=args.device, probe_windows=args.probe_windows, probe_seq_len=args.probe_seq_len)
+    enrich(args.observed, device=args.device, probe_windows=args.probe_windows, probe_seq_len=args.probe_seq_len, target_sparsity=args.target_sparsity)
 
 
 if __name__ == "__main__":
