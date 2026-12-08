@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.eval_env/
+outputs/
+src/outputs/
+backups/
+*.tar.gz
+*.zip
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.log
+*.pid
+*.jsonl
