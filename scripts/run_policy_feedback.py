@@ -14,6 +14,7 @@ from time import perf_counter
 
 import torch
 
+from diagnosis.best_of_k_editor import run_best_of_k_session, select_best_deterministic
 from diagnosis.editor_session import run_editor_session
 from diagnosis.observe_tools import ObservationTools, _tool
 from diagnosis.validator import _compile_program
@@ -278,16 +279,9 @@ def session_tools(target, parent, tokens, teacher, parent_blocks, reference_mask
                 (folder / "candidate" / filename).unlink(missing_ok=True)
             raise RuntimeError(f"{policy_id}: evaluation failed: {error}") from error
         finally:
-            if prev_mask_holder["path"]:
-                prev_dir = Path(prev_mask_holder["path"]).parent
-                for filename in ("masks.partial.bin", "masks.bin"):
-                    (prev_dir / filename).unlink(missing_ok=True)
-            cand_json = folder / "candidate" / "masks.json"
-            cand_bin = folder / "candidate" / "masks.bin"
-            if cand_json.is_file() and cand_bin.is_file():
-                prev_mask_holder["path"] = str(cand_json)
-            else:
-                prev_mask_holder["path"] = None
+            for filename in ("masks.partial.bin", "masks.bin"):
+                (folder / "candidate" / filename).unlink(missing_ok=True)
+            prev_mask_holder["path"] = None
 
         execution = measured["execution"]
         scores = measured["scores"]
@@ -532,17 +526,42 @@ def run(args):
         write_json(output / "summary.json", report)
         print(f"{args.editor} editor ready (gen={args.generation}, inherited={bool(inherited_eval)}).", flush=True)
 
-        capped_obs = _cap_observation_tools(observed.tools(), MAX_OBSERVE_CALLS)
-        tools = {
-            **capped_obs,
-            **session_tools(target, parent, tokens, teacher, parent_blocks, reference_mask, anchor, inherited_eval, config, output, report, w_dev, max_trials),
-        }
-        report["selection"] = run_editor_session(
-            editor, tokenizer, [{"role": "user", "content": (output / "task.txt").read_text(encoding="utf-8")}],
-            tools, reject_text, output, submission_tool="submit_policy",
-            submission_reminder="Choose one guardrail-passing measured policy with submit_policy (or 'inherited'/'wanda') and include a concise 1-sentence lesson.",
-            **SESSION,
-        )
+        s_tools = session_tools(target, parent, tokens, teacher, parent_blocks, reference_mask, anchor, inherited_eval, config, output, report, w_dev, max_trials)
+        report["editor_mode"] = args.editor_mode
+        if args.editor_mode == "best_of_k":
+            eval_fn = s_tools["eval_policy_fast"][1]
+            def _cleanup_prev():
+                for t in report["trials"]:
+                    for fn in ("masks.partial.bin", "masks.bin"):
+                        (output / t["policy_id"] / "candidate" / fn).unlink(missing_ok=True)
+            report["selection"] = run_best_of_k_session(
+                editor=editor, tokenizer=tokenizer, target=target, observed=observed, parent=parent,
+                eval_policy_fn=eval_fn, cleanup_fn=_cleanup_prev,
+                config=config, source=source, anchor=anchor,
+                inherited_ctx=inherited_ctx, inherited_eval=inherited_eval,
+                output=output, report=report,
+                max_trials=max_trials,
+                samples_per_round=args.samples_per_round,
+                evals_per_round=args.evals_per_round,
+                temperature=args.temperature,
+            )
+        else:
+            capped_obs = _cap_observation_tools(observed.tools(), MAX_OBSERVE_CALLS)
+            tools = {**capped_obs, **s_tools}
+            raw_sel = run_editor_session(
+                editor, tokenizer, [{"role": "user", "content": (output / "task.txt").read_text(encoding="utf-8")}],
+                tools, reject_text, output, submission_tool="submit_policy",
+                submission_reminder="Choose one guardrail-passing measured policy with submit_policy (or 'inherited'/'wanda') and include a concise 1-sentence lesson.",
+                **SESSION,
+            )
+            if args.deterministic_gate:
+                gated = select_best_deterministic(report, inherited_eval)
+                gated["editor_raw_selection"] = raw_sel
+                if raw_sel.get("lesson"):
+                    gated["lesson"] = raw_sel["lesson"]
+                report["selection"] = gated
+            else:
+                report["selection"] = raw_sel
 
         if args.gate is not None:
             report["status"] = "final_eval"
@@ -623,6 +642,11 @@ if __name__ == "__main__":
     parser.add_argument("--max-trials", type=int, default=MAX_TRIALS)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--feedback", type=Path, required=True)
+    parser.add_argument("--editor-mode", choices=("multiturn", "best_of_k"), default="multiturn")
+    parser.add_argument("--samples-per-round", type=int, default=4)
+    parser.add_argument("--evals-per-round", type=int, default=2)
+    parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--deterministic-gate", action="store_true")
     parser.add_argument("--gate", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True)
     run(parser.parse_args())
