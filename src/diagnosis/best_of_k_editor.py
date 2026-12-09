@@ -381,7 +381,7 @@ def select_best_deterministic(report: dict, inherited_eval: dict | None) -> dict
                 "score_vs_wanda": float(fb["score_vs_wanda"]),
                 "guardrail_pass": bool(fb["guardrail_pass"]),
                 "reason": (
-                    f"{t['policy_id']} passed all guardrails with score_vs_wanda={fb['score_vs_wanda']:.5f} "
+                    f"{t['policy_id']} (guardrail_pass={fb['guardrail_pass']}, score_vs_wanda={fb['score_vs_wanda']:.5f}) "
                     f"(sym_r={fb['sym_kl_ratio']:.4f}, drift_r={fb['hidden_drift_ratio']:.4f}, ppl={fb['ppl']:.4f}): "
                     f"{t.get('hypothesis', '')[:120]}"
                 ),
