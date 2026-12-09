@@ -116,6 +116,49 @@ def allocate_from_sensitivity(
     return {m: max(lo, min(hi, target - amp * norm[m])) for m in names}
 
 
+
+
+def safe_solve_right(B: torch.Tensor, A: torch.Tensor, damping: float = 1e-2) -> torch.Tensor:
+    """Solve X @ (A + damping * diag_mean * I) = B in float32 with automatic ridge conditioning."""
+    A_f = A.float()
+    B_f = B.float()
+    n = A_f.shape[0]
+    diag_mean = A_f.diagonal().mean().abs().clamp_min(1e-12)
+    reg = float(damping) * diag_mean
+    A_reg = A_f.clone()
+    idx = torch.arange(n, device=A_f.device)
+    A_reg[idx, idx] = A_reg[idx, idx] + reg
+    try:
+        X = torch.linalg.solve(A_reg, B_f.T).T
+        if torch.isfinite(X).all():
+            return X
+    except Exception:
+        pass
+    # Fallback with stronger ridge if A is severely ill-conditioned
+    A_reg[idx, idx] = A_reg[idx, idx] + 10.0 * diag_mean
+    return torch.linalg.solve(A_reg, B_f.T).T
+
+
+def line_search_step(E: torch.Tensor, D: torch.Tensor, H: torch.Tensor, per_row: bool = False) -> torch.Tensor:
+    """Exact 1D quadratic line search: alpha* = argmin_alpha tr((E + alpha*D) H (E + alpha*D)^T).
+
+    Works for ANY update direction D of shape [out, in] (returns scalar tensor, or [out, 1] if per_row=True).
+    Guards near-zero denominator rows relative to average curvature so dead rows return alpha=0 safely.
+    """
+    E_f, D_f, H_f = E.float(), D.float(), H.float()
+    DH = D_f @ H_f
+    if per_row:
+        num = -(E_f * DH).sum(dim=1, keepdim=True)
+        raw_den = (D_f * DH).sum(dim=1, keepdim=True)
+        floor = raw_den.mean().abs().clamp_min(1e-12) * 1e-6
+        alpha = torch.where(raw_den > floor, num / raw_den.clamp_min(floor), torch.zeros_like(num))
+    else:
+        num = -(E_f * DH).sum()
+        raw_den = (D_f * DH).sum()
+        alpha = num / raw_den.clamp_min(1e-12) if float(raw_den.item()) > 1e-12 else torch.zeros_like(num)
+    return torch.nan_to_num(alpha, nan=0.0, posinf=0.0, neginf=0.0)
+
+
 _OPS = {
     "scale_cols": scale_cols,
     "scale_rows": scale_rows,
@@ -124,4 +167,6 @@ _OPS = {
     "zscore_dict": zscore_dict,
     "rank_dict": rank_dict,
     "allocate_from_sensitivity": allocate_from_sensitivity,
+    "safe_solve_right": safe_solve_right,
+    "line_search_step": line_search_step,
 }

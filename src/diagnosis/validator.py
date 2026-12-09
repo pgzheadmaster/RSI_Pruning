@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 from .information import Information
 from .policy_ops import _OPS
@@ -22,27 +23,36 @@ from .policy_ops import _OPS
 
 _API = {
     "structure", "weight", "input", "output", "token_mask", "importance",
-    "context", "parent_mask", "trial_mask", "probe_points", "sensitivity", "round_counts",
+    "context", "parent_mask", "trial_mask", "probe_points", "sensitivity", "round_counts", "gram",
 }
 _ALLOCATION_ENTRIES = {"allocate", "allocate_sparsity"}
 _GROUPING_ENTRY = "construct_groups"
 _PROGRAMMING_ENTRIES = _ALLOCATION_ENTRIES | {_GROUPING_ENTRY}
-_BUILTINS = set("abs all any bool dict divmod enumerate float int len list max min range reversed round slice sorted sum tuple zip".split())
+_BUILTINS = set("Exception RuntimeError ValueError ZeroDivisionError abs all any bool dict divmod enumerate float int len list max min range reversed round slice sorted sum tuple type zip".split())
 _TORCH = set(
-    """abs amax amin arange argsort as_tensor bfloat16 bool cat clamp corrcoef count_nonzero
-    cov cumsum diag diagonal exp expm1 eye float16 float32 float64 full full_like gather int32 int64 isfinite
-    log log1p matmul max maximum mean median min minimum nan_to_num norm ones
-    ones_like pow quantile reshape sigmoid sign sort sqrt square stack std sum
-    tanh tensor topk var where zeros zeros_like""".split()
+    """abs add addmm all amax amin any arange argsort as_tensor bfloat16 bmm bool cat
+    cholesky_inverse cholesky_solve clamp clamp_max clamp_min corrcoef count_nonzero cov cumsum diag diag_embed diagonal
+    div dot einsum empty empty_like eq exp expm1 eye float16 float32 float64 full full_like
+    gather ge gt int32 int64 isfinite isinf isnan le lerp log log1p logical_and logical_not logical_or
+    lt matmul max maximum mean median min minimum mm mul mv nan_to_num ne neg no_grad nonzero norm
+    ones ones_like outer permute pow quantile reciprocal reshape rsqrt sigmoid sign sort
+    sqrt square squeeze stack std sub sum t tanh tensor topk trace transpose tril triu
+    unsqueeze var where zeros zeros_like""".split()
 )
-_LINALG = {"norm", "vector_norm", "solve", "svdvals"}
+_LINALG = {"norm", "vector_norm", "solve", "svdvals", "cholesky", "cholesky_ex", "solve_triangular", "pinv", "inv", "eigh", "lstsq"}
 _MATH = {"sqrt", "log", "log1p", "log2", "log10", "exp", "expm1", "fabs", "pow", "isfinite", "isnan", "ceil", "floor"}
+_FUNCTIONAL = {"cross_entropy", "kl_div", "mse_loss", "l1_loss", "smooth_l1_loss", "cosine_similarity", "log_softmax", "softmax", "relu", "silu", "gelu", "normalize", "huber_loss"}
 _TENSOR = set(
-    """T abs amax amin argsort bool clamp clamp_max clamp_min clone contiguous
-    cpu cumsum detach device diag diagonal dim double dtype exp expm1 expand expand_as flatten float gather get items keys values
-    index_select indices isfinite item log log1p long max mean median min nan_to_num ndim
-    norm numel permute pow quantile reshape reshape_as shape sigmoid sign size
-    sort sqrt square squeeze std sum t tanh to tolist topk transpose unsqueeze var view""".split()
+    """L Q R S T U Vh abs add add_ addmm addmm_ all amax amin any argsort bmm bool cholesky_inverse cholesky_solve clamp clamp_ clamp_max clamp_max_
+    clamp_min clamp_min_ clone contiguous copy_ cpu cumsum detach device diag diag_embed diagonal dim
+    div div_ dot double dtype eq exp expm1 expand expand_as fill_ flatten float gather ge
+    get gt eigenvalues eigenvectors factor index_add_ index_copy_ index_put_ index_select index_select_ indices info isfinite isinf isnan item items keys solution
+    le lerp log log1p logical_and logical_not logical_or long lt mT masked_fill masked_fill_
+    matmul max mean median min mm mul mul_ mv nan_to_num ndim ne neg new_empty new_full
+    new_ones new_zeros no_grad nonzero norm numel permute pow quantile reciprocal reshape reshape_as
+    rsqrt scatter scatter_ shape sigmoid sign size sort sqrt square squeeze std sub sub_ sum
+    t tanh to tolist topk trace transpose tril triu type_as unsqueeze values var view where
+    zero_""".split()
 )
 _NODES = (
     ast.Module, ast.FunctionDef, ast.arguments, ast.arg, ast.Assign, ast.Return,
@@ -51,6 +61,7 @@ _NODES = (
     ast.boolop, ast.cmpop, ast.Call, ast.Attribute, ast.keyword, ast.Subscript,
     ast.Slice, ast.Constant, ast.Name, ast.Load, ast.Store, ast.List, ast.Tuple,
     ast.Dict, ast.ListComp, ast.DictComp, ast.GeneratorExp, ast.Lambda, ast.comprehension,
+    ast.Try, ast.ExceptHandler, ast.With, ast.withitem,
 )
 
 
@@ -64,6 +75,8 @@ def _allowed_attribute(node: ast.Attribute) -> bool:
         return node.attr in _OPS
     if isinstance(owner, ast.Name) and owner.id == "math":
         return node.attr in _MATH
+    if isinstance(owner, ast.Name) and owner.id == "F":
+        return node.attr in _FUNCTIONAL
     if (
         isinstance(owner, ast.Attribute)
         and isinstance(owner.value, ast.Name)
@@ -88,6 +101,12 @@ _POLICY_SIGNATURES = {
     "allocate_sparsity": ("api", "modules", "target_sparsity"),
     "get_grouping": ("api", "module"),
 }
+_OPTIONAL_POLICY_SIGNATURES = {
+    "compensate_weights": ("api", "module", "W_orig", "keep_mask"),
+    "select_recovery_targets": ("api", "modules", "drift_report"),
+    "compute_recovery_loss": ("logits", "teacher_logits", "hidden", "teacher_hidden", "labels"),
+    "recovery_config": ("api", "drift_report", "total_steps"),
+}
 
 
 def _compile_program(source: str, entry: str, *, policy=False):
@@ -105,6 +124,11 @@ def _compile_program(source: str, entry: str, *, policy=False):
     ) for node in tree.body):
         raise ValueError("Define the policy entrypoints and helpers at file scope.")
     programming = policy or entry in _PROGRAMMING_ENTRIES
+    if policy:
+        def_names = {node.name for node in definitions}
+        for opt_name, opt_args in _OPTIONAL_POLICY_SIGNATURES.items():
+            if opt_name in def_names:
+                expected = {**expected, opt_name: opt_args}
     for name, names in expected.items():
         signature = f"{name}({', '.join(names)})"
         entries = [node for node in definitions if node.name == name]
@@ -363,12 +387,14 @@ def _tensor_namespace(program):
     safe_torch = SimpleNamespace(**{name: getattr(torch, name) for name in _TORCH})
     safe_torch.linalg = SimpleNamespace(**{name: getattr(torch.linalg, name) for name in _LINALG})
     safe_math = SimpleNamespace(**{name: getattr(math, name) for name in _MATH})
+    safe_f = SimpleNamespace(**{name: getattr(F, name) for name in _FUNCTIONAL})
     safe_ops = SimpleNamespace(**_OPS)
     namespace = {
         # Torch native operations can perform lazy internal imports.
         "__builtins__": {name: getattr(builtins, name) for name in _BUILTINS | {"__import__"}},
         "torch": safe_torch,
         "math": safe_math,
+        "F": safe_f,
         "ops": safe_ops,
     }
     exec(program, namespace)
@@ -382,7 +408,11 @@ def _tensor_function(program, entry: str):
 
 def _load_policy(source: str):
     namespace = _tensor_namespace(_compile_program(source, "policy", policy=True))
-    return {name: namespace[name] for name in _POLICY_SIGNATURES}
+    out = {name: namespace[name] for name in _POLICY_SIGNATURES}
+    for name in _OPTIONAL_POLICY_SIGNATURES:
+        if name in namespace:
+            out[name] = namespace[name]
+    return out
 
 
 def _evaluate_importance(function, snapshot: dict[str, Any]) -> torch.Tensor:
