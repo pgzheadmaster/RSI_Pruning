@@ -1,13 +1,16 @@
-"""SelfWrite-style Masked Self-Recovery Engine for Unstructured LLM Pruning.
+"""SelfWrite-style Masked Self-Recovery & Dynamic Topology Rewiring Engine.
 
 Enforces strict physical & scientific invariants:
-- Uses ONLY unlabeled calibration windows (up to all 512x512 = 262K C4 calibration tokens, zero QA/WikiText2 leakage).
-- Stores Top-128 teacher logits in host CPU RAM (~2.2 GB RAM vs 61 GB full-vocab) and reconstructs smooth finite
-  full-vocab teacher logits per microbatch so standard PyTorch `F.kl_div` (forward/reverse/sym), `F.cross_entropy`,
-  temperature scaling, and hidden-state alignment all work natively.
-- Uses `SRAdafactor` (factored 2nd moments + exact unbiased IEEE-754 stochastic rounding for BF16 weights,
-  0 extra VRAM and zero small-LR ULP truncation).
-- Strictly locks pruned positions (`W[~keep_mask] == 0`) after EVERY optimizer step and asserts bit-exact sparsity.
+- Uses ONLY unlabeled calibration windows (up to all 512x512 = 262K C4 tokens, zero QA/WikiText2 leakage).
+- Caches Top-128 parent teacher logits (~2.2 GB RAM) and reconstructs smooth finite full-vocab teacher
+  logits per microbatch so standard PyTorch `F.kl_div` (fwd/rev/sym), `F.cross_entropy`, temperature
+  scaling, and hidden-state alignment all work natively.
+- Uses `SRAdafactor` (factored 2nd moments + exact unbiased IEEE-754 stochastic rounding for BF16 weights).
+- Supports optional model-authored dynamic zeroed-weight revival (`rewire_schedule`, `rewire_scores`):
+  - Enforces strict equal-count swap (revive k dead weights <-> drop k live weights) so exact target
+    sparsity is 100% invariant at every step.
+  - Restricts revival strictly to `parent_mask & ~mask` (only weights alive in parent M_{t-1}, NEVER dense M_0!).
+- Strictly locks pruned positions (`W[~keep_mask] == 0`) after EVERY step and asserts bit-exact sparsity.
 """
 
 from __future__ import annotations
@@ -112,10 +115,7 @@ def prepare_recovery_cache(
     top_k: int = 128,
     batch_size: int = 4,
 ) -> dict:
-    """Cache Top-K parent teacher logits + final hidden states on unlabeled calibration slices in host CPU RAM.
-
-    For 512 x 512 (262,144 tokens) with Top-128 logits: only ~2.2 GB host RAM, 0 GB GPU VRAM!
-    """
+    """Cache Top-K parent teacher logits + final hidden states on unlabeled calibration slices in CPU RAM."""
     t0 = perf_counter()
     model.eval()
     device = model.get_input_embeddings().weight.device
@@ -167,23 +167,28 @@ def prepare_recovery_cache(
 
 
 def _reconstruct_teacher_logits(tv: torch.Tensor, ti: torch.Tensor, vocab_size: int) -> torch.Tensor:
-    """Reconstruct smooth finite full-vocab teacher logits [B, T-1, V] from Top-K (tail mass ~0.38%, finite log-prob)."""
-    lse = torch.logsumexp(tv, dim=-1, keepdim=True)  # [B, T-1, 1]
+    """Reconstruct smooth finite full-vocab teacher logits [B, T-1, V] from Top-K."""
+    lse = torch.logsumexp(tv, dim=-1, keepdim=True)
     tail_val = lse - 18.0
     full = tail_val.expand(tv.shape[0], tv.shape[1], vocab_size).clone()
     full.scatter_(-1, ti, tv)
     return full
 
 
-# --- Standard Fixed Recovery Baselines (for fair matched-budget Wanda/SparseGPT comparisons) ---
+# --- Standard Baselines & Default Entrypoints ---
 
 def default_select_targets(_api, modules, _drift_report) -> dict[str, float]:
     """Uniformly unfreeze all pruned Linear modules with lr_mult=1.0."""
     return {m: 1.0 for m in modules}
 
 
-def default_kl_loss(logits, teacher_logits, hidden, teacher_hidden, labels) -> torch.Tensor:
-    """Standard fixed baseline loss: pure Forward-KL self-distillation (T=1.0)."""
+def default_ce_loss(logits, _teacher_logits, _hidden, _teacher_hidden, labels) -> torch.Tensor:
+    """Standard textbook masked LM recovery: next-token cross-entropy loss."""
+    return F.cross_entropy(logits.reshape(-1, logits.shape[-1]), labels.reshape(-1))
+
+
+def default_kl_loss(logits, teacher_logits, _hidden, _teacher_hidden, _labels) -> torch.Tensor:
+    """Pure Forward-KL self-distillation (T=1.0)."""
     log_q = F.log_softmax(logits, dim=-1)
     p = F.softmax(teacher_logits, dim=-1)
     return F.kl_div(log_q, p, reduction="batchmean") / max(1, logits.shape[1])
@@ -194,6 +199,15 @@ default_kl_ce_loss = default_kl_loss
 
 def default_recovery_config(_api, _drift_report, _total_steps) -> dict:
     return {"lr": 1.5e-5, "weight_decay": 0.0, "grad_clip": 1.0, "schedule": "cosine", "warmup_frac": 0.1}
+
+
+def default_rewire_schedule(_api, _drift_report, _total_steps) -> dict:
+    """Static mask default: no dynamic rewiring."""
+    return {}
+
+
+def default_rewire_scores(_api, _module, W, _W_parent, grad, _mask, _parent_mask):
+    return grad.abs(), W.abs()
 
 
 def _lr_factor(step: int, total_steps: int, schedule: str, warmup_frac: float) -> float:
@@ -209,6 +223,34 @@ def _lr_factor(step: int, total_steps: int, schedule: str, warmup_frac: float) -
     return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
+def _parse_rewire_schedule(raw_sched, total_steps: int) -> dict[int, tuple[float, float]]:
+    """Validate and normalize rewire_schedule -> {step_int: (swap_frac, revive_alpha)}."""
+    if raw_sched is None:
+        return {}
+    if not isinstance(raw_sched, dict):
+        raise ValueError("rewire_schedule must return a dict mapping step_int -> {'swap_frac': ..., 'revive_alpha': ...}.")
+    parsed: dict[int, tuple[float, float]] = {}
+    for k, v in raw_sched.items():
+        if not isinstance(k, int) or isinstance(k, bool) or not (0 <= k < total_steps):
+            raise ValueError(f"rewire_schedule step key {k!r} must be int in [0, {total_steps - 1}].")
+        if isinstance(v, (int, float)):
+            sf, alpha = float(v), 0.0
+        elif isinstance(v, dict):
+            sf = float(v.get("swap_frac", 0.0))
+            alpha = float(v.get("revive_alpha", 0.0))
+        else:
+            raise ValueError(f"rewire_schedule[{k}] must be a dict or float.")
+        if not math.isfinite(sf) or not (0.0 <= sf <= 0.03):
+            raise ValueError(f"rewire_schedule[{k}]['swap_frac'] must be in [0.0, 0.03], got {sf}.")
+        if not math.isfinite(alpha) or not (0.0 <= alpha <= 0.25):
+            raise ValueError(f"rewire_schedule[{k}]['revive_alpha'] must be in [0.0, 0.25], got {alpha}.")
+        if sf > 0.0:
+            parsed[k] = (sf, alpha)
+    if len(parsed) > 4:
+        raise ValueError(f'rewire_schedule allows at most 4 rewire steps to prevent thrashing, got {len(parsed)}.')
+    return parsed
+
+
 def dry_run_recovery_policy(
     policy: dict,
     api,
@@ -217,10 +259,12 @@ def dry_run_recovery_policy(
     total_steps: int,
     device: torch.device,
 ) -> dict:
-    """<0.5s verification of model-authored recovery functions on tiny dummy tensors (checks autograd + finite loss)."""
+    """<0.5s verification of model-authored recovery + rewiring functions on tiny dummy tensors."""
     sel_fn = policy.get("select_recovery_targets")
     loss_fn = policy.get("compute_recovery_loss")
     cfg_fn = policy.get("recovery_config")
+    rw_sched_fn = policy.get("rewire_schedule")
+    rw_scores_fn = policy.get("rewire_scores")
 
     targets = sel_fn(api, tuple(modules), drift_report) if sel_fn else default_select_targets(api, modules, drift_report)
     if not isinstance(targets, dict):
@@ -235,7 +279,7 @@ def dry_run_recovery_policy(
         if k != "__norms__" and fv > 0.0:
             active += 1
     if active == 0 and float(targets.get("__norms__", 0.0)) <= 0.0:
-        raise ValueError("select_recovery_targets froze all parameters (at least one module must have lr_mult > 0).")
+        raise ValueError("select_recovery_targets froze all parameters.")
 
     cfg = cfg_fn(api, drift_report, total_steps) if cfg_fn else default_recovery_config(api, drift_report, total_steps)
     if not isinstance(cfg, dict):
@@ -258,12 +302,100 @@ def dry_run_recovery_policy(
             if not bool(torch.isfinite(loss).item()):
                 raise ValueError("compute_recovery_loss returned NaN or Inf.")
             if not loss.requires_grad:
-                raise ValueError("compute_recovery_loss output does not require grad (detached from logits/hidden).")
+                raise ValueError("compute_recovery_loss output does not require grad.")
             loss.backward()
             if logits.grad is None and hidden.grad is None:
-                raise ValueError("compute_recovery_loss produced zero/None gradients.")
+                raise ValueError("compute_recovery_loss produced None gradients.")
 
-    return {"active_modules": active, "norms_mult": float(targets.get("__norms__", 0.0)), "lr": lr}
+    sched = _parse_rewire_schedule(rw_sched_fn(api, drift_report, total_steps), total_steps) if rw_sched_fn else {}
+    if rw_scores_fn is not None:
+        test_mod = modules[0]
+        rows, cols = api.structure(test_mod)["weight_shape"]
+        W_d = torch.randn(rows, cols, device=device, dtype=torch.float32)
+        Wp_d = torch.randn(rows, cols, device=device, dtype=torch.float32)
+        g_d = torch.randn(rows, cols, device=device, dtype=torch.float32)
+        pm_d = torch.ones(rows, cols, device=device, dtype=torch.bool)
+        m_d = torch.rand(rows, cols, device=device) > 0.5
+        W_d.mul_(m_d)
+        res = rw_scores_fn(api, test_mod, W_d, Wp_d, g_d, m_d, pm_d)
+        if not isinstance(res, (tuple, list)) or len(res) != 2:
+            raise ValueError("rewire_scores must return a 2-tuple (revive_score, drop_score).")
+        rs, ds = res
+        for label, tens in (("revive_score", rs), ("drop_score", ds)):
+            if not isinstance(tens, torch.Tensor) or tuple(tens.shape) != (rows, cols):
+                raise ValueError(f"rewire_scores {label} must be Tensor of shape {(rows, cols)}.")
+            if bool(torch.isnan(tens).any().item()):
+                raise ValueError(f"rewire_scores {label} contains NaN.")
+        del W_d, Wp_d, g_d, pm_d, m_d, rs, ds
+
+    return {
+        "active_modules": active,
+        "norms_mult": float(targets.get("__norms__", 0.0)),
+        "lr": lr,
+        "rewire_steps": len(sched),
+    }
+
+
+@torch.no_grad()
+def _apply_rewire_step(
+    *,
+    api,
+    trainable_masked: list[tuple[str, torch.nn.Parameter, torch.Tensor]],
+    parent_weights: dict[str, torch.Tensor],
+    parent_masks: dict[str, torch.Tensor] | None,
+    rewire_scores_fn: Callable,
+    swap_frac: float,
+    revive_alpha: float,
+) -> int:
+    """Perform exact-sparsity topological swap across all active pruned modules."""
+    swapped_total = 0
+    for name, p, mask in trainable_masked:
+        if p.grad is None:
+            continue
+        device = p.device
+        pmask = parent_masks[name].to(device=device, dtype=torch.bool) if parent_masks is not None else torch.ones_like(mask)
+        dead_eligible = pmask & (~mask)
+        n_dead = int(dead_eligible.sum().item())
+        n_live = int(mask.sum().item())
+        target_k = min(int(round(n_dead * swap_frac)), n_dead, n_live)
+        if target_k <= 0:
+            continue
+
+        w_f = p.data.float()
+        wp_f = parent_weights[name].to(device=device, dtype=torch.float32)
+        g_f = p.grad.float()
+
+        r_score, d_score = rewire_scores_fn(api, name, w_f, wp_f, g_f, mask, pmask)
+        r_score = r_score.to(device=device, dtype=torch.float32).clone()
+        d_score = d_score.to(device=device, dtype=torch.float32).clone()
+        if tuple(r_score.shape) != tuple(p.shape) or tuple(d_score.shape) != tuple(p.shape):
+            raise ValueError(f"rewire_scores shape mismatch on {name}.")
+        if bool(torch.isnan(r_score).any().item()) or bool(torch.isnan(d_score).any().item()):
+            raise ValueError(f"rewire_scores produced NaN on {name}.")
+
+        r_score.masked_fill_(~dead_eligible, -float("inf"))
+        d_score.masked_fill_(~mask, float("inf"))
+
+        # Allow model to filter out undesirable dead weights by setting them to -inf (or <= 0 if revive_alpha > 0 and masked)
+        finite_dead = int(torch.isfinite(r_score).sum().item())
+        k = min(target_k, finite_dead)
+        if k <= 0:
+            continue
+
+        rev_flat = torch.topk(r_score.view(-1), k, largest=True, sorted=False).indices
+        drop_flat = torch.topk(d_score.view(-1), k, largest=False, sorted=False).indices
+
+        mask_flat = mask.view(-1)
+        w_flat = p.data.view(-1)
+        mask_flat[drop_flat] = False
+        w_flat[drop_flat] = 0.0
+        mask_flat[rev_flat] = True
+        if revive_alpha > 0.0:
+            w_flat[rev_flat] = (revive_alpha * wp_f.view(-1)[rev_flat]).to(dtype=p.data.dtype)
+        else:
+            w_flat[rev_flat] = 0.0
+        swapped_total += k
+    return swapped_total
 
 
 def run_masked_recovery(
@@ -276,26 +408,33 @@ def run_masked_recovery(
     select_fn: Callable | None = None,
     loss_fn: Callable | None = None,
     config_fn: Callable | None = None,
+    rewire_schedule_fn: Callable | None = None,
+    rewire_scores_fn: Callable | None = None,
+    parent_weights: dict[str, torch.Tensor] | None = None,
+    parent_masks: dict[str, torch.Tensor] | None = None,
     total_steps: int = 32,
     batch_size: int = 2,
     grad_accum: int = 4,
-) -> dict:
-    """Run strictly zero-mask-locked end-to-end recovery using SRAdafactor + gradient checkpointing.
-
-    `keep_masks` maps each of the 248 pruned Linear module names -> bool tensor (True=keep, False=pruned).
-    Every pruned weight stays strictly 0.0 after every step and is bit-exact verified at exit.
-    """
+    return_final_masks: bool = False,
+) -> dict | tuple[dict, dict[str, torch.Tensor]]:
+    """Run strictly zero-mask-locked end-to-end recovery (with optional dynamic rewiring)."""
     t0 = perf_counter()
     device = model.get_input_embeddings().weight.device
     modules = list(keep_masks.keys())
     drift_report = drift_report or {}
 
     sel_fn = select_fn or default_select_targets
-    l_fn = loss_fn or default_kl_loss
+    l_fn = loss_fn or default_ce_loss
     c_fn = config_fn or default_recovery_config
+    rw_sched_fn = rewire_schedule_fn or default_rewire_schedule
+    rw_scores_fn = rewire_scores_fn or default_rewire_scores
 
     target_mults = sel_fn(api, tuple(modules), drift_report)
     cfg = c_fn(api, drift_report, total_steps)
+    rewire_sched = _parse_rewire_schedule(rw_sched_fn(api, drift_report, total_steps), total_steps)
+    if rewire_sched and parent_weights is None:
+        raise ValueError("parent_weights must be provided when rewire_schedule is non-empty.")
+
     base_lr = min(2e-4, max(1e-6, float(cfg.get("lr", 1.5e-5))))
     wd = min(0.1, max(0.0, float(cfg.get("weight_decay", 0.0))))
     grad_clip = min(10.0, max(0.1, float(cfg.get("grad_clip", 1.0))))
@@ -308,7 +447,7 @@ def run_masked_recovery(
         p.requires_grad_(False)
 
     param_groups = []
-    trainable_masked: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
+    trainable_masked: list[tuple[str, torch.nn.Parameter, torch.Tensor]] = []
     active_modules = 0
     for name in modules:
         mult = float(target_mults.get(name, 0.0))
@@ -316,7 +455,7 @@ def run_masked_recovery(
             p = model.get_submodule(name).weight
             p.requires_grad_(True)
             param_groups.append({"params": [p], "lr": base_lr * mult, "base_lr": base_lr * mult})
-            trainable_masked.append((p, keep_masks[name].to(device=device, dtype=torch.bool)))
+            trainable_masked.append((name, p, keep_masks[name].to(device=device, dtype=torch.bool).clone()))
             active_modules += 1
 
     norms_mult = float(target_mults.get("__norms__", 0.0))
@@ -355,7 +494,9 @@ def run_masked_recovery(
     batches_per_epoch = max(1, (num_seqs + batch_size - 1) // batch_size)
 
     losses = []
+    total_swapped = 0
     batch_cursor = 0
+    final_masks = {m: keep_masks[m].clone() for m in modules}
     try:
         with torch.enable_grad():
             for step in range(total_steps):
@@ -388,7 +529,20 @@ def run_masked_recovery(
                     step_loss += float(loss.item())
                     del out, logits, hidden, tv, ti, tl, th, loss
 
-                for p, mask in trainable_masked:
+                # Optional model-authored dynamic topology rewiring BEFORE masking gradients!
+                if step in rewire_sched:
+                    sf, alpha = rewire_sched[step]
+                    total_swapped += _apply_rewire_step(
+                        api=api,
+                        trainable_masked=trainable_masked,
+                        parent_weights=parent_weights,
+                        parent_masks=parent_masks,
+                        rewire_scores_fn=rw_scores_fn,
+                        swap_frac=sf,
+                        revive_alpha=alpha,
+                    )
+
+                for _name, p, mask in trainable_masked:
                     if p.grad is not None:
                         p.grad.mul_(mask)
 
@@ -397,11 +551,13 @@ def run_masked_recovery(
                 optimizer.step()
 
                 with torch.no_grad():
-                    for p, mask in trainable_masked:
+                    for _name, p, mask in trainable_masked:
                         p.data.mul_(mask)
 
                 losses.append(round(step_loss, 5))
     finally:
+        for name, _p, mask in trainable_masked:
+            final_masks[name] = mask.to("cpu")
         optimizer.zero_grad(set_to_none=True)
         del optimizer, trainable_masked
         model.gradient_checkpointing_disable()
@@ -414,17 +570,25 @@ def run_masked_recovery(
     total_w = 0
     total_zeros = 0
     expected_zeros = 0
+    mask_flips = 0
     with torch.no_grad():
-        for name, mask_cpu in keep_masks.items():
+        for name in modules:
             w = model.get_submodule(name).weight.data
+            mask_cpu = final_masks[name]
+            orig_cpu = keep_masks[name]
             mask = mask_cpu.to(device=w.device, dtype=torch.bool)
             if bool((w[~mask] != 0).any().item()):
                 raise RuntimeError(f"ZERO-MASK VIOLATION on {name} after masked recovery!")
+            if int(mask_cpu.sum().item()) != int(orig_cpu.sum().item()):
+                raise RuntimeError(f"SPARSITY COUNT DRIFT on {name} after rewiring!")
+            if parent_masks is not None and bool((mask_cpu & (~parent_masks[name])).any().item()):
+                raise RuntimeError(f"MONOTONICITY VIOLATION: revived weight outside parent_mask on {name}!")
             total_w += w.numel()
             total_zeros += int((w == 0).sum().item())
             expected_zeros += int((~mask).sum().item())
+            mask_flips += int((mask_cpu != orig_cpu).sum().item())
 
-    return {
+    rec_info = {
         "total_steps": total_steps,
         "grad_accum": grad_accum,
         "tokens_processed": total_steps * grad_accum * batch_size * int(cache["seq_len"]),
@@ -432,6 +596,9 @@ def run_masked_recovery(
         "norms_unfrozen": len(norm_params),
         "base_lr": base_lr,
         "schedule": schedule,
+        "rewire_events": len(rewire_sched),
+        "total_swapped_pairs": total_swapped,
+        "net_mask_flip_pct": round(100.0 * mask_flips / max(1, total_w), 3),
         "loss_start": losses[0] if losses else None,
         "loss_end": losses[-1] if losses else None,
         "loss_min": min(losses) if losses else None,
@@ -440,3 +607,6 @@ def run_masked_recovery(
         "verified_sparsity": round(total_zeros / max(1, total_w), 6),
         "recovery_seconds": round(perf_counter() - t0, 2),
     }
+    if return_final_masks:
+        return rec_info, final_masks
+    return rec_info

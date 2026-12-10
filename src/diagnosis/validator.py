@@ -28,19 +28,19 @@ _API = {
 _ALLOCATION_ENTRIES = {"allocate", "allocate_sparsity"}
 _GROUPING_ENTRY = "construct_groups"
 _PROGRAMMING_ENTRIES = _ALLOCATION_ENTRIES | {_GROUPING_ENTRY}
-_BUILTINS = set("Exception RuntimeError ValueError ZeroDivisionError abs all any bool dict divmod enumerate float int len list max min range reversed round slice sorted sum tuple type zip".split())
+_BUILTINS = set("Exception RuntimeError ValueError ZeroDivisionError abs all any bool dict divmod enumerate float hasattr int isinstance len list set max min range reversed round slice sorted sum tuple type zip".split())
 _TORCH = set(
     """abs add addmm all amax amin any arange argsort as_tensor bfloat16 bmm bool cat
     cholesky_inverse cholesky_solve clamp clamp_max clamp_min corrcoef count_nonzero cov cumsum diag diag_embed diagonal
     div dot einsum empty empty_like eq exp expm1 eye float16 float32 float64 full full_like
-    gather ge gt int32 int64 isfinite isinf isnan le lerp log log1p logical_and logical_not logical_or
+    gather ge gt int32 int64 isfinite isinf isnan le lerp log log1p log_softmax logical_and logical_not logical_or
     lt matmul max maximum mean median min minimum mm mul mv nan_to_num ne neg no_grad nonzero norm
     ones ones_like outer permute pow quantile reciprocal reshape rsqrt sigmoid sign sort
     sqrt square squeeze stack std sub sum t tanh tensor topk trace transpose tril triu
     unsqueeze var where zeros zeros_like""".split()
 )
 _LINALG = {"norm", "vector_norm", "solve", "svdvals", "cholesky", "cholesky_ex", "solve_triangular", "pinv", "inv", "eigh", "lstsq"}
-_MATH = {"sqrt", "log", "log1p", "log2", "log10", "exp", "expm1", "fabs", "pow", "isfinite", "isnan", "ceil", "floor"}
+_MATH = {"sqrt", "log", "log1p", "log2", "log10", "exp", "expm1", "fabs", "pow", "isfinite", "isnan", "ceil", "floor", "cos", "sin", "pi"}
 _FUNCTIONAL = {"cross_entropy", "kl_div", "mse_loss", "l1_loss", "smooth_l1_loss", "cosine_similarity", "log_softmax", "softmax", "relu", "silu", "gelu", "normalize", "huber_loss"}
 _TENSOR = set(
     """L Q R S T U Vh abs add add_ addmm addmm_ all amax amin any argsort bmm bool cholesky_inverse cholesky_solve clamp clamp_ clamp_max clamp_max_
@@ -50,8 +50,8 @@ _TENSOR = set(
     le lerp log log1p logical_and logical_not logical_or long lt mT masked_fill masked_fill_
     matmul max mean median min mm mul mul_ mv nan_to_num ndim ne neg new_empty new_full
     new_ones new_zeros no_grad nonzero norm numel permute pow quantile reciprocal reshape reshape_as
-    rsqrt scatter scatter_ shape sigmoid sign size sort sqrt square squeeze std sub sub_ sum
-    t tanh to tolist topk trace transpose tril triu type_as unsqueeze values var view where
+    rsqrt scatter scatter_ shape sigmoid sign size softmax sort sqrt square squeeze std sub sub_ sum
+    t tanh to tolist topk trace transpose tril triu type_as unsqueeze append copy count discard endswith extend index lower pop replace rsplit setdefault split startswith strip union update upper values var view where
     zero_""".split()
 )
 _NODES = (
@@ -59,8 +59,8 @@ _NODES = (
     ast.If, ast.IfExp, ast.For, ast.Break, ast.Continue, ast.Pass, ast.Expr,
     ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.operator, ast.unaryop,
     ast.boolop, ast.cmpop, ast.Call, ast.Attribute, ast.keyword, ast.Subscript,
-    ast.Slice, ast.Constant, ast.Name, ast.Load, ast.Store, ast.List, ast.Tuple,
-    ast.Dict, ast.ListComp, ast.DictComp, ast.GeneratorExp, ast.Lambda, ast.comprehension,
+    ast.Slice, ast.Constant, ast.JoinedStr, ast.FormattedValue, ast.Name, ast.Load, ast.Store, ast.List, ast.Tuple,
+    ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp, ast.Lambda, ast.comprehension,
     ast.Try, ast.ExceptHandler, ast.With, ast.withitem,
 )
 
@@ -89,10 +89,20 @@ def _allowed_attribute(node: ast.Attribute) -> bool:
 
 class _PreloadedTorch(ast.NodeTransformer):
     def visit_Import(self, node: ast.Import):
-        if len(node.names) == 1:
-            entry = node.names[0]
-            if entry.name in ('torch', 'math') and entry.asname in (None, entry.name):
-                return ast.copy_location(ast.Pass(), node)
+        if all(
+            (e.name in ('torch', 'math') and e.asname in (None, e.name))
+            or (e.name == 'torch.nn.functional' and e.asname in (None, 'F'))
+            for e in node.names
+        ):
+            return ast.copy_location(ast.Pass(), node)
+        return node
+
+    def visit_ImportFrom(self, node: ast.ImportFrom):
+        if node.module in ('torch.nn', 'torch') and all(
+            e.name in ('functional', 'nn') and e.asname in (None, 'F', e.name)
+            for e in node.names
+        ):
+            return ast.copy_location(ast.Pass(), node)
         return node
 
 
@@ -106,6 +116,8 @@ _OPTIONAL_POLICY_SIGNATURES = {
     "select_recovery_targets": ("api", "modules", "drift_report"),
     "compute_recovery_loss": ("logits", "teacher_logits", "hidden", "teacher_hidden", "labels"),
     "recovery_config": ("api", "drift_report", "total_steps"),
+    "rewire_schedule": ("api", "drift_report", "total_steps"),
+    "rewire_scores": ("api", "module", "W", "W_parent", "grad", "mask", "parent_mask"),
 }
 
 
@@ -119,7 +131,7 @@ def _compile_program(source: str, entry: str, *, policy=False):
     }
     definitions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
     expected = _POLICY_SIGNATURES if policy else {entry: signatures.get(entry, ("api", "module"))}
-    if policy and any(not isinstance(node, (ast.FunctionDef, ast.Pass)) and not (
+    if policy and any(not isinstance(node, (ast.FunctionDef, ast.Pass, ast.Assign)) and not (
         isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
     ) for node in tree.body):
         raise ValueError("Define the policy entrypoints and helpers at file scope.")

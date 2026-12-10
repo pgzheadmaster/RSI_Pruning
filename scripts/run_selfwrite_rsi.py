@@ -36,8 +36,10 @@ from pruning.gate_metrics import GateMetrics
 from pruning.history_archive import append_generation, load_history, save_history, select_context
 from pruning.live_programs import _proportional_counts, read_json, write_json
 from pruning.masked_recovery import (
-    default_kl_ce_loss,
+    default_ce_loss,
     default_recovery_config,
+    default_rewire_schedule,
+    default_rewire_scores,
     default_select_targets,
     dry_run_recovery_policy,
     prepare_recovery_cache,
@@ -77,12 +79,19 @@ def compute_recovery_loss(logits, teacher_logits, hidden, teacher_hidden, labels
 
 def recovery_config(api, drift_report, total_steps):
     return {"lr": 1.5e-5, "weight_decay": 0.0, "grad_clip": 1.0, "schedule": "cosine", "warmup_frac": 0.1}
+
+def rewire_schedule(api, drift_report, total_steps):
+    return {}
+
+def rewire_scores(api, module, W, W_parent, grad, mask, parent_mask):
+    return grad.abs(), W.abs()
 """
 
 _AXES = (
-    "Focus on `compute_recovery_loss` and `recovery_config`: improve the loss (e.g., KL temperature, reverse/symmetric KL, hidden-state MSE/cosine alignment, CE weighting) and learning rate / schedule to recover more capability within the fixed step budget.",
-    "Focus on `select_recovery_targets` using the live `drift_report`: allocate higher lr multipliers to the highest-drift blocks or most fragile families (`mlp`/`self_attn`/`linear_attn`), optionally unfreeze `'__norms__'`, or freeze low-drift layers to prevent overfitting.",
-    "Jointly co-design pruning (`allocate_sparsity` / `score_weights`) AND recovery (`select_recovery_targets` + `compute_recovery_loss` + `recovery_config`) so fragile layers are both better protected and better recovered.",
+    "Focus on `compute_recovery_loss` and `recovery_config`: the naive CE baseline ignores the parent teacher (`teacher_logits`, `teacher_hidden`); explore better recovery objectives (e.g., logit distillation, hidden alignment, hybrid objectives) and drift-adaptive lr/schedule.",
+    "Focus on PRUNING-SPECIFIC DYNAMIC TOPOLOGY REWIRING (`rewire_schedule` and `rewire_scores`): during recovery, gradients also flow to zeroed weights (`grad` on `parent_mask & ~mask`). Design when/how much to revive wrongly-pruned weights (`swap_frac`, `revive_alpha` in [0, 1]) and how to score dead weights to revive vs live weights to drop while keeping exact sparsity invariant.",
+    "Focus on `select_recovery_targets` using the live `drift_report`: allocate adaptive lr multipliers across blocks/families (`mlp`/`self_attn`/`linear_attn`) and optionally unfreeze 1D RMSNorms (`'__norms__'`).",
+    "Jointly co-design non-uniform pruning (`allocate_sparsity` / `score_weights`), dynamic topology rewiring (`rewire_schedule` / `rewire_scores`), and adaptive recovery (`select_recovery_targets` / `compute_recovery_loss` / `recovery_config`).",
 )
 
 
@@ -374,13 +383,19 @@ class SelfWriteEvaluator:
                 pre_scores, _ = proxy_metrics(self.model, self.proxy_tokens, self.proxy_teacher, parent_blocks=self.parent_blocks)
             drift_report = self._build_drift_report(pre_scores, alloc_info)
 
-            rec_info = run_masked_recovery(
+            parent_w_map = {m: self._backup_params[f"{m}.weight"] for m in self.module_names}
+            rec_info, final_masks = run_masked_recovery(
                 self.model, keep_masks, self.recovery_cache,
                 api=self.api, drift_report=drift_report,
                 select_fn=policy.get("select_recovery_targets") or default_select_targets,
-                loss_fn=policy.get("compute_recovery_loss") or default_kl_ce_loss,
+                loss_fn=policy.get("compute_recovery_loss") or default_ce_loss,
                 config_fn=policy.get("recovery_config") or default_recovery_config,
+                rewire_schedule_fn=policy.get("rewire_schedule") or default_rewire_schedule,
+                rewire_scores_fn=policy.get("rewire_scores") or default_rewire_scores,
+                parent_weights=parent_w_map,
+                parent_masks=self.parent_masks,
                 total_steps=self.total_steps, batch_size=self.batch_size, grad_accum=4,
+                return_final_masks=True,
             )
 
             with torch.inference_mode():
@@ -417,7 +432,7 @@ class SelfWriteEvaluator:
                     "hidden_drift_ratio": round(drift_r, 6),
                     "ppl_ratio": round(ppl_r, 6),
                 })
-            return out, (keep_masks if keep_final_weights else None)
+            return out, (final_masks if keep_final_weights else None)
         finally:
             if not keep_final_weights:
                 self.restore_parent()
@@ -440,15 +455,17 @@ def _format_selfwrite_prompt(*, gen: int, parent_pct: int, target_pct: int, boun
 
     return f"""Gen {gen} Round {round_idx}/{total_rounds}: You are a {parent_pct}%-sparse Ornith-1.5-9B model performing SelfWrite-style Recursive Self-Improvement to {target_pct}% cumulative unstructured sparsity (bounds {bounds}, exact zero-mask locked after every recovery step).
 
-=== Your Two-Phase Self-Improvement Program (`policy.py`) ===
+=== Your Two-Phase Pruning + Dynamic-Rewiring Recovery Program (`policy.py`) ===
 1. Pruning phase: `score_weights(api, module)`, `allocate_sparsity(api, modules, target_sparsity)`, `get_grouping(api, module)`
-2. Observe-driven Self-Recovery phase (fixed budget: {total_steps} SR-Adafactor steps x 4 grad_accum = {total_steps * 4096} unlabeled C4 tokens, strict `W[~keep_mask]==0` lock):
-   Immediately after pruning, the harness measures `drift_report` on the pruned model and passes it into:
+2. Observe-driven Self-Recovery & Dynamic Zeroed-Weight Revival (fixed budget: {total_steps} SR-Adafactor steps x 4 grad_accum = {total_steps * 4096} unlabeled C4 tokens, strict exact sparsity lock `W[~mask]==0`):
+   Immediately after pruning, the harness measures `drift_report` on the pruned model and calls:
    - `select_recovery_targets(api, modules, drift_report)` -> dict mapping module names to lr multipliers (`0.0`=freeze, `1.0`=base lr, up to `10.0`; optional `'__norms__': mult` unfreezes 1D RMSNorms).
    - `compute_recovery_loss(logits, teacher_logits, hidden, teacher_hidden, labels)` -> scalar differentiable loss (`logits`/`teacher_logits`: `[B, T-1, V]` float32; `hidden`/`teacher_hidden`: `[B, T, D]` float32; `labels`: `[B, T-1]` long).
    - `recovery_config(api, drift_report, total_steps)` -> dict `{{'lr': [1e-6..2e-4], 'weight_decay': [0..0.1], 'grad_clip': [0.1..10], 'schedule': 'cosine'|'linear'|'constant', 'warmup_frac': [0..0.3]}}`.
+   - `rewire_schedule(api, drift_report, total_steps)` -> dict `{{step_int: {{'swap_frac': [0.0..0.03], 'revive_alpha': [0.0..0.25] (at most 4 rewire steps)}}}}` (empty `{{}}` = static mask; at `step_int`, top-k zeroed weights inside `parent_mask & ~mask` are revived with value `revive_alpha * W_parent` while bottom-k live weights are dropped to 0.0, keeping exact sparsity invariant!).
+   - `rewire_scores(api, module, W, W_parent, grad, mask, parent_mask)` -> 2-tuple `(revive_score, drop_score)` of float tensors matching `W.shape` (higher `revive_score` on dead weights -> revived; lower `drop_score` on live weights -> dropped; set undesirable dead entries to `-float('inf')` to skip them).
 
-=== Objective (LOWER IS BETTER; Uniform Wanda + Fixed Pure-KL Recovery lr=1.5e-5 = 1.00000) ===
+=== Objective (LOWER IS BETTER; Uniform Wanda + Fixed Pure-KL Recovery, static mask = 1.00000) ===
 score_vs_anchor = 0.5 * (sym_kl / {anchor['sym_kl']:.5f}) + 0.5 * (hidden_drift / {anchor['final_hidden_rel_l2']:.5f})
 Guardrail (must pass ALL 3): ppl_ratio <= {PPL_TOL}, sym_kl_ratio <= {SYM_KL_TOL}, hidden_drift_ratio <= {DRIFT_TOL}.
 
@@ -478,7 +495,8 @@ Guardrail (must pass ALL 3): ppl_ratio <= {PPL_TOL}, sym_kl_ratio <= {SYM_KL_TOL
 {axis_hint}
 
 === Output Format (STRICT) ===
-Write one concise line `HYPOTHESIS: <what pruning/recovery improvement you designed and why>`, followed by ONE complete ```python ... ``` block implementing all 6 functions.
+Define all 8 functions at file top level (NO nested `def` inside functions, NO top-level code outside `def`).
+Write one concise line `HYPOTHESIS: <what pruning/rewiring/recovery improvement you designed and why>`, followed by ONE complete ```python ... ``` block implementing all 8 functions.
 """
 
 
@@ -493,7 +511,7 @@ def _self_debug_one(model, tokenizer, orig_code: str, error_msg: str, seed: int)
 === Verifier Error ===
 {error_msg}
 
-Fix ONLY the bug(s) and output one line `HYPOTHESIS: <what you fixed>` followed by ONE complete ```python ... ``` block containing all 6 functions."""
+Fix ONLY the bug(s) (keep all 8 functions at file top level, no nested `def`) and output one line `HYPOTHESIS: <what you fixed>` followed by ONE complete ```python ... ``` block containing all 8 functions."""
     return _sample_one(model, tokenizer, prompt, temperature=0.4, top_p=0.9, max_thinking_tokens=384, max_new_tokens=1408, seed=seed)
 
 
@@ -549,7 +567,7 @@ def run_generation(
     leaderboard = [{
         "id": "anchor", "score": 1.0, "pass": True, "sym_r": 1.0, "drift_r": 1.0,
         "ppl": anc_fb["ppl"], "pre_ppl": anc_fb["post_prune"]["ppl"],
-        "note": "Uniform Wanda + Fixed Pure-KL Recovery (lr=1.5e-5)", "code": BASELINE_ANCHOR_CODE,
+        "note": "Uniform Wanda + Fixed Pure-KL Recovery (static mask, lr=1.5e-5)", "code": BASELINE_ANCHOR_CODE,
         "family_avg_sparsity": anc_fb["family_avg_sparsity"],
         "top5_pre_drift": anc_fb["post_prune"]["top5_drift_blocks"],
         "top5_post_drift": anc_fb["top5_post_drift_blocks"],
@@ -712,7 +730,8 @@ def run_generation(
                         f"(pre_ppl={fb['post_prune']['ppl']:.3f} -> post_ppl={fb['ppl']:.4f}, "
                         f"sym_r={fb['sym_kl_ratio']:.4f}, drift_r={fb['hidden_drift_ratio']:.4f}, "
                         f"loss {fb['recovery']['loss_start']}->{fb['recovery']['loss_end']}, "
-                        f"lr={fb['recovery']['base_lr']}, active={fb['recovery']['active_modules']}/248) "
+                        f"lr={fb['recovery']['base_lr']}, active={fb['recovery']['active_modules']}/248, "
+                        f"flips={fb['recovery']['net_mask_flip_pct']}%) "
                         f"time={fb['total_seconds']:.1f}s",
                         flush=True,
                     )

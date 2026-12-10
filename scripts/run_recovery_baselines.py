@@ -19,6 +19,7 @@ from pruning.evaluation import _load_model
 from pruning.gate_metrics import GateMetrics
 from pruning.live_programs import read_json, write_json
 from pruning.masked_recovery import (
+    default_ce_loss,
     default_kl_loss,
     default_recovery_config,
     default_select_targets,
@@ -30,6 +31,7 @@ from pruning.masked_recovery import (
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--method", choices=("wanda", "sparsegpt"), required=True)
+    parser.add_argument("--loss-mode", choices=("ce", "kl"), default="ce")
     parser.add_argument("--sparsities", type=float, nargs="+", default=[0.5, 0.6, 0.7])
     parser.add_argument("--observed", type=Path, required=True)
     parser.add_argument("--gate", type=Path, required=True)
@@ -61,7 +63,8 @@ def main():
 
     summary = {}
     for rate in args.sparsities:
-        tag = f"{args.method}_fixedrec_s{int(round(rate * 100))}"
+        tag_mid = "stdsft" if args.loss_mode == "ce" else "fixedrec"
+        tag = f"{args.method}_{tag_mid}_s{int(round(rate * 100))}"
         t0 = perf_counter()
         print(f"\n=== Running {tag} on {args.device} (steps={args.total_steps}, ga={args.grad_accum}) ===", flush=True)
         model, tokenizer = _load_model(checkpoint, args.device)
@@ -82,7 +85,7 @@ def main():
             keep_masks,
             cache,
             select_fn=default_select_targets,
-            loss_fn=default_kl_loss,
+            loss_fn=(default_ce_loss if args.loss_mode == "ce" else default_kl_loss),
             config_fn=default_recovery_config,
             total_steps=args.total_steps,
             batch_size=args.batch_size,
@@ -102,7 +105,7 @@ def main():
         )
         gate_metrics = scorer.score()
         result = {
-            "method": f"{args.method}+fixed_recovery",
+            "method": f"{args.method}+" + ("standard_sft_ce" if args.loss_mode == "ce" else "fixed_kl"),
             "target_sparsity": rate,
             "prune_info": prune_info,
             "recovery_info": rec_info,
@@ -128,7 +131,8 @@ def main():
         gc.collect()
         torch.cuda.empty_cache()
 
-    write_json(out / f"{args.method}_fixedrec_summary.json", summary)
+    sum_tag = "stdsft" if args.loss_mode == "ce" else "fixedrec"
+    write_json(out / f"{args.method}_{sum_tag}_summary.json", summary)
     print(f"\nALL {args.method.upper()}+FIXED_RECOVERY RUNS COMPLETE!", flush=True)
 
 
