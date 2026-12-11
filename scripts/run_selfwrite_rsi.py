@@ -107,13 +107,15 @@ def rewire_scores(api, module, W, W_parent, grad, mask, parent_mask):
 
 MODULAR_PHASES = (
     {
-        "name": "Phase 1: Non-Uniform Pruning",
-        "target_fns": ("score_weights", "allocate_sparsity", "get_grouping"),
+        "name": "Phase 1: Non-Uniform Sparsity Allocation",
+        "target_fns": ("allocate_sparsity",),
         "directive": (
-            "Improve ONLY the pruning phase (`allocate_sparsity`, `score_weights`, `get_grouping`). "
-            "Use `api.structure(m)` (such as `block_index`, `module_family`, `layer_type`, `input_cv`, `output_cv`, "
-            "`weight_std`, `parent_sparsity`) and `ops.allocate_from_sensitivity` or direct per-module sparsity rates "
-            "within bounds to protect the most sensitive blocks/families while shifting sparsity to redundant modules."
+            "Improve ONLY `allocate_sparsity(api, modules, target_sparsity)` (keep `score_weights` and `get_grouping` frozen). "
+            "Use `api.structure(m)` (`block_index`, `module_family`, `layer_type`, `input_cv`, `output_cv`, `weight_std`, `parent_sparsity`) "
+            "and the live `Top-4 drift blocks` above to assign LOWER sparsity to high-drift / boundary / attention modules "
+            "and HIGHER sparsity to lower-sensitivity / middle MLP modules (either via direct per-module offsets clamped to bounds, "
+            "or via `ops.allocate_from_sensitivity(modules, sens, target_sparsity, ...)`). "
+            "Note: `allocate_sparsity` does NOT receive `W` or `drift_report` — read per-module properties via `info = api.structure(m)`."
         ),
     },
     {
@@ -124,7 +126,10 @@ MODULAR_PHASES = (
             "During recovery, gradients flow to zeroed weights (`grad` on `parent_mask & ~mask`). Decide WHEN (up to 4 "
             "early/mid steps in `[0..total_steps-1]`), HOW MUCH (`swap_frac` in `(0, 0.03]`), and with WHAT initialization "
             "scale (`revive_alpha` in `[0.0, 0.25]`) to revive wrongly-pruned weights while dropping equal counts of weak "
-            "live weights (`revive_score`, `drop_score`), keeping exact sparsity 100% invariant."
+            "live weights (`revive_score`, `drop_score`), keeping exact sparsity 100% invariant. "
+            "First-order physics: reviving a zeroed weight to `revive_alpha * W_parent` changes loss by `~ grad * (revive_alpha * W_parent)`, "
+            "so only weights with `-grad * W_parent > 0` reduce loss upon revival; for `drop_score` (lower = dropped), "
+            "drop weak-magnitude/low-importance live weights (e.g. `W.abs()` or `W.abs() * info['input_l2'].unsqueeze(0)`), NOT small-gradient backbone weights."
         ),
     },
     {
@@ -132,8 +137,9 @@ MODULAR_PHASES = (
         "target_fns": ("select_recovery_targets", "compute_recovery_loss", "recovery_config"),
         "directive": (
             "Improve ONLY the masked self-recovery phase (`select_recovery_targets`, `compute_recovery_loss`, `recovery_config`). "
-            "Use live `drift_report` to allocate per-block/family lr multipliers (and optionally unfreeze 1D RMSNorms via "
-            "`'__norms__': mult`), tune `lr` in `[1e-6, 2e-4]` and schedule, or refine the distillation/hidden-alignment loss."
+            "Use live `drift_report` to allocate per-block/family lr multipliers, tune 1D RMSNorm unfreezing (`'__norms__': mult`, "
+            "e.g. `1.0..3.0` to re-calibrate residual scales), and adapt `lr` (e.g. `1.0e-5..3.0e-5`, often higher at 60%-70% sparsity) "
+            "and schedule/loss to minimize sym_kl and hidden drift against M0."
         ),
     },
 )
@@ -981,7 +987,7 @@ def run_generation(
             t_b = perf_counter()
             batch_outputs = _sample_batch(
                 model, tokenizer, [prompt_text] * samples_per_round,
-                temperature=temperature, top_p=0.9,
+                temperature=temperature, top_p=0.92,
                 max_thinking_tokens=320, max_new_tokens=960, seed=seed_base,
             )
             batch_s = round(perf_counter() - t_b, 2)
@@ -1020,9 +1026,9 @@ def run_generation(
                         logf.write(json.dumps(rec, ensure_ascii=False) + "\n")
             logf.flush()
 
-            # Batched self-debug (single batched call for up to 3 failed patches ONLY if we need more valid candidates)
+            # Batched self-debug (single batched call for up to 4 failed patches ONLY if we need more valid candidates)
             if len(valid_batch) < evals_per_round and to_debug:
-                repair_items = to_debug[:3]
+                repair_items = to_debug[:4]
                 debug_prompts = [_format_debug_prompt(p_code, target_fns, err1) for _, p_code, err1, _ in repair_items]
                 t_d = perf_counter()
                 debug_outs = _sample_batch(
@@ -1053,7 +1059,7 @@ def run_generation(
                         rec.update(status="self_debug_reject", initial_error=err1, debug_error=str(exc2)[:200])
                         print(f"    -> sample {k+1} SELF-DEBUG REJECT: {str(exc2)[:105]}", flush=True)
                     logf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                for _, _, err1, rec in to_debug[3:]:
+                for _, _, err1, rec in to_debug[4:]:
                     stats["rejected"] += 1
                     rec.update(status="dry_reject", error=err1)
                     logf.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -1182,9 +1188,9 @@ def main():
     parser.add_argument("--total-steps", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--grad-accum", type=int, default=2)
-    parser.add_argument("--samples-per-round", type=int, default=4)
+    parser.add_argument("--samples-per-round", type=int, default=8)
     parser.add_argument("--evals-per-round", type=int, default=2)
-    parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--no-selfgen", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
