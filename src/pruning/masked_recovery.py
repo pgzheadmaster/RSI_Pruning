@@ -105,6 +105,162 @@ class SRAdafactor(Adafactor):
         return loss
 
 
+_GENERIC_SELFGEN_STARTERS = (
+    "Explain clearly step by step how ",
+    "Compare the key differences between ",
+    "Consider a practical everyday scenario where ",
+    "Analyze the main cause and effect of ",
+    "Describe the underlying mechanism behind ",
+    "When solving a difficult problem in science or engineering, ",
+    "Walk through the logical reasoning needed to determine ",
+    "Summarize the most important principles governing ",
+    "What happens physically and logically when ",
+    "Provide a clear, structured breakdown of ",
+    "In everyday life, people often need to decide how to ",
+    "Suppose two systems interact under constraints: ",
+    "A common misconception about how things work is that ",
+    "To verify whether a conclusion follows from the evidence, ",
+    "Think carefully about the sequence of events when ",
+    "Evaluate the pros, cons, and trade-offs of ",
+)
+
+
+@torch.inference_mode()
+def build_mixed_recovery_sequences(
+    model,
+    tokenizer,
+    cal_ids: torch.Tensor,
+    *,
+    num_c4: int = 256,
+    num_selfgen: int = 256,
+    seq_len: int = 512,
+    gen_batch_size: int = 32,
+    temperature: float = 0.8,
+    top_p: float = 0.95,
+    seed: int = 42,
+) -> torch.Tensor:
+    """Build an interleaved 50% C4 + 50% on-policy Self-Generated recovery corpus (ZERO external QA data).
+
+    Half of the self-generated rollouts continue 32-token prefixes from C4; half expand generic
+    open-ended reasoning/explanation starters so the parent model M_{t-1} preserves its own
+    native reasoning/instruction distribution alongside broad C4 web coverage.
+    """
+    t0 = perf_counter()
+    model.eval()
+    device = model.get_input_embeddings().weight.device
+
+    # 1. Collect C4 slices
+    c4_chunks = []
+    for row in cal_ids:
+        for start in range(0, row.numel() - seq_len + 1, seq_len):
+            c4_chunks.append(row[start:start + seq_len].clone())
+            if len(c4_chunks) >= max(num_c4, num_selfgen):
+                break
+        if len(c4_chunks) >= max(num_c4, num_selfgen):
+            break
+    c4_seqs = torch.stack(c4_chunks[:num_c4], dim=0).to(dtype=torch.long)
+
+    if num_selfgen <= 0:
+        return c4_seqs
+
+    # 2. Build prompt prefixes (half from C4 32-token prefixes, half from generic starters + C4 topic snippets)
+    prev_pad_side = getattr(tokenizer, "padding_side", "right")
+    tokenizer.padding_side = "left"
+    pad_id = tokenizer.pad_token_id
+    if pad_id is None:
+        pad_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
+
+    prefix_len = 32
+    prompts = []
+    half_sg = num_selfgen // 2
+    # First half: pure 32-token C4 prefixes (on-policy continuation of C4 topics)
+    for i in range(half_sg):
+        src = c4_chunks[(num_c4 // 2 + i) % len(c4_chunks)]
+        prompts.append(src[:prefix_len].tolist())
+    # Second half: generic open-ended starter + 12-token topic seed from C4 (zero benchmark leakage!)
+    for i in range(num_selfgen - half_sg):
+        starter = _GENERIC_SELFGEN_STARTERS[i % len(_GENERIC_SELFGEN_STARTERS)]
+        snippet_ids = c4_chunks[(i * 3 + 7) % len(c4_chunks)][16:28].tolist()
+        snippet_txt = tokenizer.decode(snippet_ids, skip_special_tokens=True).strip()
+        full_txt = f"{starter}{snippet_txt}"
+        ids = tokenizer.encode(full_txt, add_special_tokens=True)
+        if len(ids) > prefix_len:
+            ids = ids[:prefix_len]
+        elif len(ids) < prefix_len:
+            ids = [pad_id] * (prefix_len - len(ids)) + ids
+        prompts.append(ids)
+
+    prompt_tensor = torch.tensor(prompts, dtype=torch.long)  # [num_selfgen, prefix_len]
+    gen_list = []
+    gen_rng = torch.Generator(device=device)
+    gen_rng.manual_seed(seed)
+    prev_cache = getattr(model.config, "use_cache", True)
+    model.config.use_cache = True
+    try:
+        for i in range(0, num_selfgen, gen_batch_size):
+            batch_in = prompt_tensor[i:i + gen_batch_size].to(device)
+            attn_mask = (batch_in != pad_id).long()
+            # Ensure at least last token attended
+            attn_mask[:, -1] = 1
+            torch.manual_seed(seed + i)
+            out_ids = model.generate(
+                input_ids=batch_in,
+                attention_mask=attn_mask,
+                max_new_tokens=seq_len - prefix_len,
+                min_new_tokens=seq_len - prefix_len,
+                do_sample=True,
+                temperature=temperature,
+                top_p=top_p,
+                pad_token_id=pad_id,
+                use_cache=True,
+            )
+            # Strip left padding if any and ensure exact seq_len
+            for row in out_ids.to("cpu"):
+                if row.numel() >= seq_len:
+                    gen_list.append(row[-seq_len:].clone())
+                else:
+                    pad_tail = torch.full((seq_len - row.numel(),), pad_id, dtype=torch.long)
+                    gen_list.append(torch.cat([row, pad_tail], dim=0))
+            del batch_in, attn_mask, out_ids
+    finally:
+        tokenizer.padding_side = prev_pad_side
+        model.config.use_cache = prev_cache
+        if hasattr(model, "model") and hasattr(model.model, "rope_deltas"):
+            model.model.rope_deltas = None
+        torch.cuda.empty_cache()
+
+    sg_seqs = torch.stack(gen_list, dim=0).to(dtype=torch.long)
+    # Guard against accidental multimodal vision special tokens in VLM text-only generation
+    bad_special_ids = {
+        tid for tid in (
+            getattr(tokenizer, "image_token_id", None),
+            getattr(tokenizer, "video_token_id", None),
+            248054, 248055, 248056, 248057,
+        ) if isinstance(tid, int)
+    }
+    eos_fill = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else pad_id
+    for bid in bad_special_ids:
+        sg_seqs[sg_seqs == bid] = eos_fill
+
+    # 3. Interleave 1:1 [c4_0, sg_0, c4_1, sg_1, ...] so EVERY microbatch/step sees balanced 50/50 C4 + Self-Gen!
+    interleaved = []
+    n_pairs = min(c4_seqs.shape[0], sg_seqs.shape[0])
+    for i in range(n_pairs):
+        interleaved.append(c4_seqs[i])
+        interleaved.append(sg_seqs[i])
+    if c4_seqs.shape[0] > n_pairs:
+        interleaved.extend(c4_seqs[n_pairs:])
+    if sg_seqs.shape[0] > n_pairs:
+        interleaved.extend(sg_seqs[n_pairs:])
+    mixed = torch.stack(interleaved, dim=0)
+    print(
+        f"[build_mixed_recovery_sequences] Built {mixed.shape[0]}x{mixed.shape[1]} mixed corpus "
+        f"({num_c4} C4 + {num_selfgen} on-policy Self-Gen) in {perf_counter()-t0:.1f}s",
+        flush=True,
+    )
+    return mixed
+
+
 @torch.inference_mode()
 def prepare_recovery_cache(
     model,
@@ -114,21 +270,27 @@ def prepare_recovery_cache(
     seq_len: int = 512,
     top_k: int = 128,
     batch_size: int = 4,
+    override_seqs: torch.Tensor | None = None,
 ) -> dict:
-    """Cache Top-K parent teacher logits + final hidden states on unlabeled calibration slices in CPU RAM."""
+    """Cache Top-K parent teacher logits + final hidden states on unlabeled calibration/mixed slices in CPU RAM."""
     t0 = perf_counter()
     model.eval()
+    if hasattr(model, 'model') and hasattr(model.model, 'rope_deltas'):
+        model.model.rope_deltas = None
     device = model.get_input_embeddings().weight.device
 
-    chunks = []
-    for row in cal_ids:
-        for start in range(0, row.numel() - seq_len + 1, seq_len):
-            chunks.append(row[start:start + seq_len].clone())
+    if override_seqs is not None:
+        seqs = override_seqs[:num_seqs, :seq_len].to(dtype=torch.long).clone()
+    else:
+        chunks = []
+        for row in cal_ids:
+            for start in range(0, row.numel() - seq_len + 1, seq_len):
+                chunks.append(row[start:start + seq_len].clone())
+                if len(chunks) >= num_seqs:
+                    break
             if len(chunks) >= num_seqs:
                 break
-        if len(chunks) >= num_seqs:
-            break
-    seqs = torch.stack(chunks, dim=0).to(dtype=torch.long)
+        seqs = torch.stack(chunks, dim=0).to(dtype=torch.long)
 
     topk_vals, topk_idxs, hiddens = [], [], []
     vocab_size = None
