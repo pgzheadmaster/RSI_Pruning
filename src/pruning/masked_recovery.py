@@ -442,6 +442,12 @@ def dry_run_recovery_policy(
             active += 1
     if active == 0 and float(targets.get("__norms__", 0.0)) <= 0.0:
         raise ValueError("select_recovery_targets froze all parameters.")
+    min_active = max(1, len(modules) // 4)
+    if active < min_active:
+        raise ValueError(
+            f"select_recovery_targets left only {active}/{len(modules)} modules active (minimum {min_active}); "
+            "key the dict by exact string module names from `modules`."
+        )
 
     cfg = cfg_fn(api, drift_report, total_steps) if cfg_fn else default_recovery_config(api, drift_report, total_steps)
     if not isinstance(cfg, dict):
@@ -449,6 +455,13 @@ def dry_run_recovery_policy(
     lr = float(cfg.get("lr", 1.5e-5))
     if not math.isfinite(lr) or not (1e-6 <= lr <= 2e-4):
         raise ValueError(f"recovery_config['lr'] must be in [1e-6, 2e-4], got {lr}.")
+    mean_mult = sum(float(targets.get(m, 0.0)) for m in modules) / max(1, len(modules))
+    mean_eff_lr = lr * mean_mult
+    if mean_eff_lr < 5e-6:
+        raise ValueError(
+            f"Mean effective LR ({mean_eff_lr:.2e} = lr {lr:.2e} * mean_mult {mean_mult:.2f}) is too low (<5e-6); "
+            "ensure select_recovery_targets keys match exact module name strings in `modules` with reasonable multipliers."
+        )
 
     if loss_fn is not None:
         with torch.enable_grad():
@@ -470,15 +483,18 @@ def dry_run_recovery_policy(
                 raise ValueError("compute_recovery_loss produced None gradients.")
 
     sched = _parse_rewire_schedule(rw_sched_fn(api, drift_report, total_steps), total_steps) if rw_sched_fn else {}
+    dry_eligible_pct = 0.0
     if rw_scores_fn is not None:
         test_mod = modules[0]
-        rows, cols = api.structure(test_mod)["weight_shape"]
-        W_d = torch.randn(rows, cols, device=device, dtype=torch.float32)
-        Wp_d = torch.randn(rows, cols, device=device, dtype=torch.float32)
-        g_d = torch.randn(rows, cols, device=device, dtype=torch.float32)
-        pm_d = torch.ones(rows, cols, device=device, dtype=torch.bool)
-        m_d = torch.rand(rows, cols, device=device) > 0.5
-        W_d.mul_(m_d)
+        Wp_d = api.weight(test_mod).to(device=device, dtype=torch.float32)
+        rows, cols = Wp_d.shape
+        pm_d = api.parent_mask(test_mod).to(device=device, dtype=torch.bool)
+        gen_dry = torch.Generator(device=device)
+        gen_dry.manual_seed(0)
+        # Simulate realistic newly-pruned mask (~50% of parent_mask) and realistic recovery gradient scale (~1e-4)
+        m_d = pm_d & (torch.rand(rows, cols, device=device, generator=gen_dry) > 0.5)
+        W_d = Wp_d * m_d
+        g_d = torch.randn(rows, cols, device=device, dtype=torch.float32, generator=gen_dry) * 1e-4
         res = rw_scores_fn(api, test_mod, W_d, Wp_d, g_d, m_d, pm_d)
         if not isinstance(res, (tuple, list)) or len(res) != 2:
             raise ValueError("rewire_scores must return a 2-tuple (revive_score, drop_score).")
@@ -488,13 +504,34 @@ def dry_run_recovery_policy(
                 raise ValueError(f"rewire_scores {label} must be Tensor of shape {(rows, cols)}.")
             if bool(torch.isnan(tens).any().item()):
                 raise ValueError(f"rewire_scores {label} contains NaN.")
+        if sched:
+            dead_elig = pm_d & (~m_d)
+            n_dead = int(dead_elig.sum().item())
+            n_live = int(m_d.sum().item())
+            rs_chk = rs.to(device=device, dtype=torch.float32).masked_fill(~dead_elig, -float("inf"))
+            ds_chk = ds.to(device=device, dtype=torch.float32).masked_fill(~m_d, float("inf"))
+            finite_dead = int(torch.isfinite(rs_chk).sum().item())
+            finite_live = int(torch.isfinite(ds_chk).sum().item())
+            dry_eligible_pct = round(100.0 * finite_dead / max(1, n_dead), 2)
+            if finite_dead < max(1, int(0.001 * n_dead)):
+                w_std = float(Wp_d[pm_d].std().item()) if bool(pm_d.any().item()) else 0.0
+                raise ValueError(
+                    f"rewire_scores marked only {finite_dead}/{n_dead} ({dry_eligible_pct}%) dead weights finite on real "
+                    f"weight scale (W_parent std={w_std:.4f}, grad std=1e-4); 0% weights would revive! Avoid hardcoded "
+                    "absolute magnitude thresholds — use relative/sign/rank scores instead."
+                )
+            if finite_live < max(1, int(0.001 * n_live)):
+                raise ValueError(f"rewire_scores marked only {finite_live}/{n_live} live weights finite for dropping.")
+            del rs_chk, ds_chk
         del W_d, Wp_d, g_d, pm_d, m_d, rs, ds
 
     return {
         "active_modules": active,
         "norms_mult": float(targets.get("__norms__", 0.0)),
         "lr": lr,
+        "mean_eff_lr": round(mean_eff_lr, 8),
         "rewire_steps": len(sched),
+        "dry_rewire_elig_pct": dry_eligible_pct,
     }
 
 
@@ -511,10 +548,12 @@ def _apply_rewire_step(
 ) -> int:
     """Perform exact-sparsity topological swap across all active pruned modules."""
     swapped_total = 0
-    for name, p, mask in trainable_masked:
+    for name, p, mask_ref in trainable_masked:
         if p.grad is None:
             continue
         device = p.device
+        on_gpu = (mask_ref.device == device)
+        mask = mask_ref if on_gpu else mask_ref.to(device=device, dtype=torch.bool)
         pmask = parent_masks[name].to(device=device, dtype=torch.bool) if parent_masks is not None else torch.ones_like(mask)
         dead_eligible = pmask & (~mask)
         n_dead = int(dead_eligible.sum().item())
@@ -538,7 +577,7 @@ def _apply_rewire_step(
         r_score.masked_fill_(~dead_eligible, -float("inf"))
         d_score.masked_fill_(~mask, float("inf"))
 
-        # Allow model to filter out undesirable dead weights by setting them to -inf (or <= 0 if revive_alpha > 0 and masked)
+        # Allow model to filter out undesirable dead weights by setting them to -inf
         finite_dead = int(torch.isfinite(r_score).sum().item())
         k = min(target_k, finite_dead)
         if k <= 0:
@@ -556,6 +595,8 @@ def _apply_rewire_step(
             w_flat[rev_flat] = (revive_alpha * wp_f.view(-1)[rev_flat]).to(dtype=p.data.dtype)
         else:
             w_flat[rev_flat] = 0.0
+        if not on_gpu:
+            mask_ref.copy_(mask, non_blocking=False)
         swapped_total += k
     return swapped_total
 
@@ -608,6 +649,11 @@ def run_masked_recovery(
     for p in model.parameters():
         p.requires_grad_(False)
 
+    # Auto-place 6.9 GB bool masks on CPU when free VRAM is tight (<58 GiB) so bs=4 runs safely without OOM
+    torch.cuda.empty_cache()
+    free_bytes, _ = torch.cuda.mem_get_info(device) if device.type == "cuda" else (0, 0)
+    masks_on_gpu = (free_bytes >= 58 * 1024**3)
+
     param_groups = []
     trainable_masked: list[tuple[str, torch.nn.Parameter, torch.Tensor]] = []
     active_modules = 0
@@ -617,7 +663,8 @@ def run_masked_recovery(
             p = model.get_submodule(name).weight
             p.requires_grad_(True)
             param_groups.append({"params": [p], "lr": base_lr * mult, "base_lr": base_lr * mult})
-            trainable_masked.append((name, p, keep_masks[name].to(device=device, dtype=torch.bool).clone()))
+            m_t = keep_masks[name].to(device=device, dtype=torch.bool).clone() if masks_on_gpu else keep_masks[name].to(dtype=torch.bool).clone()
+            trainable_masked.append((name, p, m_t))
             active_modules += 1
 
     norms_mult = float(target_mults.get("__norms__", 0.0))
@@ -706,7 +753,8 @@ def run_masked_recovery(
 
                 for _name, p, mask in trainable_masked:
                     if p.grad is not None:
-                        p.grad.mul_(mask)
+                        m_dev = mask if mask.device == p.device else mask.to(device=p.device, dtype=torch.bool)
+                        p.grad.mul_(m_dev)
 
                 all_trainable = [p for g in optimizer.param_groups for p in g["params"] if p.grad is not None]
                 torch.nn.utils.clip_grad_norm_(all_trainable, grad_clip)
@@ -714,9 +762,12 @@ def run_masked_recovery(
 
                 with torch.no_grad():
                     for _name, p, mask in trainable_masked:
-                        p.data.mul_(mask)
+                        m_dev = mask if mask.device == p.device else mask.to(device=p.device, dtype=torch.bool)
+                        p.data.mul_(m_dev)
 
                 losses.append(round(step_loss, 5))
+                if step >= 8 and losses[0] > 0.0 and step_loss > max(2.5 * losses[0], losses[0] + 5.0):
+                    raise RuntimeError(f"Diverging recovery loss at step {step}: {step_loss:.4f} >> start {losses[0]:.4f} (early abort)")
     finally:
         for name, _p, mask in trainable_masked:
             final_masks[name] = mask.to("cpu")

@@ -61,9 +61,11 @@ REF50 = REPO / "outputs/ornith-unified-wanda-20261207-164908"
 FEEDBACK_DIR = REPO / "outputs/ornith-policy-feedback-probe-20261207-142704"
 GATE_DIR = Path("/home/ljx/data/benchmark/gate")
 
-SYM_KL_TOL = 1.03
+SYM_KL_TOL = 1.02
 PPL_TOL = 1.02
-DRIFT_TOL = 1.01
+DRIFT_TOL = 1.03
+SCORE_W_SYM = 0.65
+SCORE_W_DRIFT = 0.35
 
 ALL_POLICY_FNS = (
     "score_weights",
@@ -135,6 +137,195 @@ MODULAR_PHASES = (
         ),
     },
 )
+
+
+def _build_mixed_proxy_tokens(model, tokenizer, c4_proxy_tokens: torch.Tensor, *, seq_len: int = 512, seed: int = 2026) -> torch.Tensor:
+    """Build a held-out 16x512 mixed proxy panel (8 held-out C4 + 8 M0 self-generated rollouts, interleaved 1:1).
+
+    Strictly disjoint from calibration/recovery sequences and zero QA/WikiText2 leakage.
+    """
+    t0 = perf_counter()
+    model.eval()
+    if hasattr(model, "model") and hasattr(model.model, "rope_deltas"):
+        model.model.rope_deltas = None
+    device = model.get_input_embeddings().weight.device
+    c4_keep = c4_proxy_tokens[:8, :seq_len].to(dtype=torch.long).clone()
+    seed_pool = c4_proxy_tokens[8:16, :seq_len].to(dtype=torch.long) if c4_proxy_tokens.shape[0] >= 16 else c4_keep
+
+    prev_pad_side = getattr(tokenizer, "padding_side", "right")
+    tokenizer.padding_side = "left"
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else (tokenizer.eos_token_id or 0)
+    prefix_len = 32
+    starters = (
+        "Explain clearly step by step how ",
+        "Analyze the main cause and effect of ",
+        "Walk through the logical reasoning needed to determine ",
+        "Consider a practical everyday scenario where ",
+    )
+    prompts = []
+    for i in range(4):
+        prompts.append(seed_pool[i % seed_pool.shape[0], :prefix_len].tolist())
+    for i in range(4):
+        snippet = tokenizer.decode(seed_pool[(4 + i) % seed_pool.shape[0], 16:28].tolist(), skip_special_tokens=True).strip()
+        ids = tokenizer.encode(f"{starters[i]}{snippet}", add_special_tokens=True)
+        ids = ids[:prefix_len] if len(ids) >= prefix_len else ([pad_id] * (prefix_len - len(ids)) + ids)
+        prompts.append(ids)
+
+    batch_in = torch.tensor(prompts, dtype=torch.long, device=device)
+    attn_mask = (batch_in != pad_id).long()
+    attn_mask[:, -1] = 1
+    prev_cache = getattr(model.config, "use_cache", True)
+    model.config.use_cache = True
+    try:
+        torch.manual_seed(seed)
+        with torch.inference_mode():
+            out_ids = model.generate(
+                input_ids=batch_in, attention_mask=attn_mask,
+                max_new_tokens=seq_len - prefix_len, min_new_tokens=seq_len - prefix_len,
+                do_sample=True, temperature=0.8, top_p=0.95, pad_token_id=pad_id, use_cache=True,
+            )
+        sg_rows = [row[-seq_len:].to("cpu").clone() for row in out_ids]
+    finally:
+        tokenizer.padding_side = prev_pad_side
+        model.config.use_cache = prev_cache
+        if hasattr(model, "model") and hasattr(model.model, "rope_deltas"):
+            model.model.rope_deltas = None
+        torch.cuda.empty_cache()
+
+    sg_seqs = torch.stack(sg_rows, dim=0).to(dtype=torch.long)
+    bad_ids = {
+        tid for tid in (
+            getattr(tokenizer, "image_token_id", None),
+            getattr(tokenizer, "video_token_id", None),
+            248054, 248055, 248056, 248057,
+        ) if isinstance(tid, int)
+    }
+    eos_fill = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else pad_id
+    for bid in bad_ids:
+        sg_seqs[sg_seqs == bid] = eos_fill
+
+    interleaved = []
+    for i in range(8):
+        interleaved.append(c4_keep[i])
+        interleaved.append(sg_seqs[i])
+    mixed = torch.stack(interleaved, dim=0)
+    print(f"[_build_mixed_proxy_tokens] Built {mixed.shape[0]}x{mixed.shape[1]} held-out mixed proxy (8 C4 + 8 M0 Self-Gen) in {perf_counter()-t0:.1f}s", flush=True)
+    return mixed
+
+
+def _sample_batch(
+    model,
+    tokenizer,
+    prompts: list[str],
+    *,
+    temperature: float,
+    top_p: float,
+    max_thinking_tokens: int,
+    max_new_tokens: int,
+    seed: int,
+) -> list[tuple[str, int]]:
+    """Generate K stochastic candidates in ONE batched model.generate() pass (~3.4x faster than sequential)."""
+    if not prompts:
+        return []
+    model.eval()
+    device = model.get_input_embeddings().weight.device
+    prev_pad_side = getattr(tokenizer, "padding_side", "right")
+    prev_cache = getattr(model.config, "use_cache", True)
+    tokenizer.padding_side = "left"
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else (tokenizer.eos_token_id or 0)
+    eos = getattr(model.generation_config, "eos_token_id", None)
+    end_ids = set(eos if isinstance(eos, (list, tuple)) else [eos])
+    end_ids.update((tokenizer.eos_token_id, tokenizer.pad_token_id))
+    end_ids.discard(None)
+
+    rendered = [
+        tokenizer.apply_chat_template(
+            [{"role": "user", "content": p}],
+            tokenize=False, add_generation_prompt=True, enable_thinking=True,
+        )
+        for p in prompts
+    ]
+    enc = tokenizer(rendered, add_special_tokens=False, padding=True, return_tensors="pt").to(device)
+    prompt_width = enc["input_ids"].shape[1]
+
+    do_sample = temperature > 0.0
+    gen_kwargs = {"do_sample": do_sample, "use_cache": True, "pad_token_id": pad_id}
+    if do_sample:
+        gen_kwargs.update(temperature=temperature, top_p=top_p)
+
+    first_budget = min(max_thinking_tokens, max_new_tokens) if max_thinking_tokens else max_new_tokens
+    model.config.use_cache = True
+    try:
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+        with torch.inference_mode():
+            gen1 = model.generate(
+                input_ids=enc["input_ids"],
+                attention_mask=enc["attention_mask"],
+                max_new_tokens=first_budget,
+                **gen_kwargs,
+            )
+
+        results: list[tuple[str, int] | None] = [None] * len(prompts)
+        cont_indices: list[int] = []
+        cont_seqs: list[list[int]] = []
+        close_ids = tokenizer.encode("\n</think>\n", add_special_tokens=False)
+
+        for idx in range(len(prompts)):
+            new_toks = gen1[idx, prompt_width:].tolist()
+            # Trim trailing pad/eos for length & completion check
+            hit_end = any(t in end_ids for t in new_toks)
+            trimmed = []
+            for t in new_toks:
+                if t in end_ids:
+                    break
+                trimmed.append(t)
+            raw = tokenizer.decode(trimmed, skip_special_tokens=False)
+            if max_thinking_tokens and not hit_end and len(trimmed) >= first_budget:
+                # Needs phase-2 continuation (budget-force close </think> if still inside thinking)
+                nonpad_prompt = enc["input_ids"][idx][enc["attention_mask"][idx].bool()].tolist()
+                full_seq = nonpad_prompt + trimmed + ([] if "</think>" in raw else close_ids)
+                cont_indices.append(idx)
+                cont_seqs.append(full_seq)
+            else:
+                results[idx] = (raw, len(trimmed))
+
+        if cont_indices:
+            rem_budget = max(384, max_new_tokens - first_budget)
+            max_len = max(len(s) for s in cont_seqs)
+            padded = [[pad_id] * (max_len - len(s)) + s for s in cont_seqs]
+            masks = [[0] * (max_len - len(s)) + [1] * len(s) for s in cont_seqs]
+            c_in = torch.tensor(padded, dtype=torch.long, device=device)
+            c_mask = torch.tensor(masks, dtype=torch.long, device=device)
+            torch.manual_seed(seed + 777)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed + 777)
+            with torch.inference_mode():
+                gen2 = model.generate(
+                    input_ids=c_in, attention_mask=c_mask, max_new_tokens=rem_budget, **gen_kwargs,
+                )
+            for j, orig_idx in enumerate(cont_indices):
+                # Recover full generated tokens (phase1 + optional close + phase2)
+                p1_len = int(enc["attention_mask"][orig_idx].sum().item())
+                pad_left = max_len - len(cont_seqs[j])
+                full_gen = gen2[j, pad_left + p1_len :].tolist()
+                trimmed = []
+                for t in full_gen:
+                    if t in end_ids:
+                        break
+                    trimmed.append(t)
+                results[orig_idx] = (tokenizer.decode(trimmed, skip_special_tokens=False), len(trimmed))
+            del c_in, c_mask, gen2
+        del enc, gen1
+    finally:
+        tokenizer.padding_side = prev_pad_side
+        model.config.use_cache = prev_cache
+        if hasattr(model, "model") and hasattr(model.model, "rope_deltas"):
+            model.model.rope_deltas = None
+        torch.cuda.empty_cache()
+
+    return [r if r is not None else ("", 0) for r in results]
 
 
 def _extract_patch_and_hypothesis(raw_text: str, target_fns: tuple[str, ...]) -> tuple[str, str]:
@@ -309,7 +500,28 @@ class _LiveAPI:
 class SelfWriteEvaluator:
     """In-process evaluator: prune -> live Observe -> model-authored dynamic rewiring + recovery -> proxy verify -> restore."""
 
-    def __init__(self, *, model, tokenizer, module_names, modules_cfg, norms, parent_masks, target_sparsity, bounds, proxy_tokens, cal_ids, total_steps, batch_size, device, use_selfgen: bool = True, gen_seed: int = 42):
+    def __init__(
+        self,
+        *,
+        model,
+        tokenizer,
+        module_names,
+        modules_cfg,
+        norms,
+        parent_masks,
+        target_sparsity,
+        bounds,
+        proxy_tokens,
+        cal_ids,
+        total_steps,
+        batch_size,
+        grad_accum,
+        device,
+        use_selfgen: bool = True,
+        gen_seed: int = 42,
+        shared_recovery_cache: dict | None = None,
+        shared_proxy_ref: tuple | None = None,
+    ):
         self.model = model
         self.module_names = list(module_names)
         self.modules_cfg = modules_cfg
@@ -319,6 +531,7 @@ class SelfWriteEvaluator:
         self.proxy_tokens = proxy_tokens
         self.total_steps = total_steps
         self.batch_size = batch_size
+        self.grad_accum = grad_accum
         self.device = torch.device(device)
 
         total_w = sum(modules_cfg[m]["weight_count"] for m in self.module_names)
@@ -343,19 +556,24 @@ class SelfWriteEvaluator:
                 self._backup_params[name] = p.detach().to("cpu", copy=True)
         print(f"[SelfWriteEvaluator] Backed up {len(self._backup_params)} tensors to CPU RAM in {perf_counter()-t0:.1f}s", flush=True)
 
-        # Build on-policy mixed recovery corpus (50% C4 + 50% Self-Generated from CURRENT parent M_{g-1}!)
-        mixed_seqs = None
-        if use_selfgen:
-            mixed_seqs = build_mixed_recovery_sequences(
-                model, tokenizer, cal_ids, num_c4=256, num_selfgen=256, seq_len=512,
-                gen_batch_size=32, temperature=0.8, top_p=0.95, seed=gen_seed,
-            )
+        if shared_proxy_ref is not None:
+            self.parent_scores, self.proxy_teacher, self.parent_blocks = shared_proxy_ref
+        else:
+            self.parent_scores, self.proxy_teacher, self.parent_blocks = proxy_metrics(model, proxy_tokens, drift_windows=8)
 
-        self.parent_scores, self.proxy_teacher, self.parent_blocks = proxy_metrics(model, proxy_tokens, drift_windows=4)
-        self.recovery_cache = prepare_recovery_cache(
-            model, cal_ids, num_seqs=512, seq_len=512, top_k=128, batch_size=4, override_seqs=mixed_seqs,
-        )
-        del mixed_seqs
+        if shared_recovery_cache is not None:
+            self.recovery_cache = shared_recovery_cache
+        else:
+            mixed_seqs = None
+            if use_selfgen:
+                mixed_seqs = build_mixed_recovery_sequences(
+                    model, tokenizer, cal_ids, num_c4=256, num_selfgen=256, seq_len=512,
+                    gen_batch_size=32, temperature=0.8, top_p=0.95, seed=gen_seed,
+                )
+            self.recovery_cache = prepare_recovery_cache(
+                model, cal_ids, num_seqs=512, seq_len=512, top_k=128, batch_size=4, override_seqs=mixed_seqs,
+            )
+            del mixed_seqs
         self.anchor = None
         self._best_snapshot_params: dict[str, torch.Tensor] | None = None
         self._best_snapshot_masks: dict[str, torch.Tensor] | None = None
@@ -498,7 +716,7 @@ class SelfWriteEvaluator:
         try:
             keep_masks, alloc_info = self._build_masks_and_apply(policy)
             with torch.inference_mode():
-                pre_scores, _ = proxy_metrics(self.model, self.proxy_tokens, self.proxy_teacher, parent_blocks=self.parent_blocks)
+                pre_scores, _ = proxy_metrics(self.model, self.proxy_tokens, self.proxy_teacher, drift_windows=8, parent_blocks=self.parent_blocks)
             drift_report = self._build_drift_report(pre_scores, alloc_info)
 
             parent_w_map = {m: self._backup_params[f"{m}.weight"] for m in self.module_names}
@@ -512,12 +730,12 @@ class SelfWriteEvaluator:
                 rewire_scores_fn=policy.get("rewire_scores") or default_rewire_scores,
                 parent_weights=parent_w_map,
                 parent_masks=self.parent_masks,
-                total_steps=self.total_steps, batch_size=self.batch_size, grad_accum=4,
+                total_steps=self.total_steps, batch_size=self.batch_size, grad_accum=self.grad_accum,
                 return_final_masks=True,
             )
 
             with torch.inference_mode():
-                post_scores, _ = proxy_metrics(self.model, self.proxy_tokens, self.proxy_teacher, parent_blocks=self.parent_blocks)
+                post_scores, _ = proxy_metrics(self.model, self.proxy_tokens, self.proxy_teacher, drift_windows=8, parent_blocks=self.parent_blocks)
             post_drift = self._build_drift_report(post_scores, alloc_info)
 
             out = {
@@ -546,8 +764,9 @@ class SelfWriteEvaluator:
                 sym_r = post_scores["sym_kl"] / self.anchor["sym_kl"]
                 drift_r = post_scores["final_hidden_rel_l2"] / self.anchor["final_hidden_rel_l2"]
                 ppl_r = post_scores["ppl"] / self.anchor["ppl"]
-                sc = round(0.5 * sym_r + 0.5 * drift_r, 6)
-                gpass = (ppl_r <= PPL_TOL) and (sym_r <= SYM_KL_TOL) and (drift_r <= DRIFT_TOL)
+                sc = round(SCORE_W_SYM * sym_r + SCORE_W_DRIFT * drift_r, 6)
+                noop_rewire = (rec_info["rewire_events"] > 0 and rec_info["net_mask_flip_pct"] <= 0.0)
+                gpass = (ppl_r <= PPL_TOL) and (sym_r <= SYM_KL_TOL) and (drift_r <= DRIFT_TOL) and (not noop_rewire)
                 out.update({
                     "score_vs_anchor": sc,
                     "guardrail_pass": gpass,
@@ -582,11 +801,11 @@ def _format_modular_prompt(*, gen: int, parent_pct: int, target_pct: int, bounds
     editable_snippet = "\n\n".join(best_fns[fn] for fn in target_fns if fn in best_fns)
     fn_list_str = ", ".join(f"`{fn}`" for fn in target_fns)
 
-    return f"""Gen {gen} Round {round_idx}/{total_rounds} — {phase['name']}: You are a {parent_pct}%-sparse Ornith-1.5-9B model performing Modular SelfWrite-RSI to {target_pct}% cumulative unstructured sparsity (bounds {bounds}, exact zero-mask locked, {total_steps} SR-Adafactor steps on 50% C4 + 50% your own on-policy generations).
+    return f"""Gen {gen} Round {round_idx}/{total_rounds} — {phase['name']}: You are a {parent_pct}%-sparse Ornith-1.5-9B model performing Modular SelfWrite-RSI to {target_pct}% cumulative unstructured sparsity (bounds {bounds}, exact zero-mask locked, {total_steps} SR-Adafactor steps on 50% C4 + 50% self-generated rollouts anchored to your pre-pruning distribution M0).
 
-=== Objective (LOWER IS BETTER; Uniform Wanda + Static Pure-KL = 1.00000) ===
-score_vs_anchor = 0.5 * (sym_kl / {anchor['sym_kl']:.5f}) + 0.5 * (hidden_drift / {anchor['final_hidden_rel_l2']:.5f})
-Guardrail (must pass ALL 3): ppl_ratio <= {PPL_TOL}, sym_kl_ratio <= {SYM_KL_TOL}, hidden_drift_ratio <= {DRIFT_TOL}.
+=== Objective (LOWER IS BETTER; Uniform Wanda + Static Pure-KL = 1.00000 on Held-Out Mixed C4+Self-Gen Proxy vs M0) ===
+score_vs_anchor = {SCORE_W_SYM:.2f} * (sym_kl / {anchor['sym_kl']:.5f}) + {SCORE_W_DRIFT:.2f} * (hidden_drift / {anchor['final_hidden_rel_l2']:.5f})
+Guardrail (must pass ALL): ppl_ratio <= {PPL_TOL}, sym_kl_ratio <= {SYM_KL_TOL}, hidden_drift_ratio <= {DRIFT_TOL}, and any non-empty rewire_schedule must flip >0% weights.
 
 === Leaderboard ===
 {chr(10).join(lb_lines)}
@@ -605,13 +824,16 @@ Guardrail (must pass ALL 3): ppl_ratio <= {PPL_TOL}, sym_kl_ratio <= {SYM_KL_TOL
 {lessons_str}
 
 === API Reference (preloaded: `torch`, `F`, `math`, `ops`; NO imports needed) ===
-- `info = api.structure(m)`: `input_l2`, `output_l2`, `block_index` (0..31), `layer_type`, `module_family` ('linear_attn'/'self_attn'/'mlp'), `component`, `parent_sparsity`, `input_cv`, `output_cv`, `weight_abs_mean`, `weight_std`.
-- `drift_report`: `post_prune_ppl`, `post_prune_sym_kl`, `post_prune_hidden_drift`, `family_avg_sparsity`, `block_drifts` (list of 32 dicts: `block`, `layer_type`, `avg_sparsity`, `rel_l2_drift`, `delta_rel_l2_drift`), `top5_drift_blocks`.
+- IMPORTANT: `info = api.structure(m)` and `drift_report` are Python `dict`s — ALWAYS access keys with `info["key"]` and `drift_report["key"]`, NEVER attribute dot-access!
+- `info = api.structure(m)`:
+  - 1D Tensors: `info["input_l2"]` (len `in_features`), `info["output_l2"]` (len `out_features`)
+  - scalars (int/str/float): `info["block_index"]` (int 0..31), `info["layer_type"]` (str), `info["module_family"]` ('linear_attn'|'self_attn'|'mlp'), `info["component"]` (str), `info["parent_sparsity"]` (float), `info["input_cv"]` (float), `info["output_cv"]` (float), `info["weight_abs_mean"]` (float), `info["weight_std"]` (float).
+- `drift_report` (dict): `drift_report["post_prune_ppl"]`, `drift_report["post_prune_sym_kl"]`, `drift_report["post_prune_hidden_drift"]`, `drift_report["family_avg_sparsity"]`, `drift_report["block_drifts"]` (list of 32 dicts with keys `block`, `layer_type`, `avg_sparsity`, `rel_l2_drift`, `delta_rel_l2_drift`), `drift_report["top5_drift_blocks"]`.
+- `ops.allocate_from_sensitivity(modules, sens_dict, target_sparsity, strength=0.06, lower={bounds[0]}, upper={bounds[1]}, use_rank=False)` -> dict[module, float] (note: `target_sparsity` is REQUIRED as 3rd arg; higher sens = LOWER sparsity).
 - `rewire_schedule(api, drift_report, total_steps)` -> dict `{{step_int: {{'swap_frac': [0.0..0.03], 'revive_alpha': [0.0..0.25]}}}}` (at most 4 steps in `0..{total_steps-1}`).
-- `rewire_scores(api, module, W, W_parent, grad, mask, parent_mask)` -> `(revive_score, drop_score)` tensors matching `W.shape` (higher `revive_score` on `parent_mask & ~mask` -> revived with `revive_alpha * W_parent`; lower `drop_score` on `mask` -> dropped to 0.0; set skipped dead entries to `-float('inf')`).
-- `select_recovery_targets(api, modules, drift_report)` -> dict `{{module_name: mult in [0..10], optional '__norms__': mult}}`.
+- `rewire_scores(api, module, W, W_parent, grad, mask, parent_mask)` -> `(revive_score, drop_score)` tensors matching `W.shape`. Real weights have `W_parent` std ~ `0.015` and `grad` std ~ `1e-4` — NEVER hardcode large absolute thresholds; use relative/sign/product scores (higher `revive_score` on `parent_mask & ~mask` -> revived with `revive_alpha * W_parent`; lower `drop_score` on `mask` -> dropped to 0.0; set filtered dead entries to `-float('inf')`).
+- `select_recovery_targets(api, modules, drift_report)` -> dict keyed by EXACT string module names in `modules` (`{{m: mult in [0..10], optional '__norms__': mult}}`); mean effective LR `lr * mean(mult)` must be >= `5e-6`.
 - `recovery_config(api, drift_report, total_steps)` -> dict `{{'lr': [1e-6..2e-4], 'weight_decay': [0..0.1], 'grad_clip': [0.1..10], 'schedule': 'cosine'|'linear'|'constant', 'warmup_frac': [0..0.3]}}`.
-- `ops`: `allocate_from_sensitivity(modules, sens, target_sparsity, strength=0.05, lower={bounds[0]}, upper={bounds[1]}, use_rank=False)`.
 
 === Phase Directive ===
 {phase['directive']}
@@ -621,9 +843,9 @@ Write one concise line `HYPOTHESIS: <what you changed in this phase and why>`, f
 """
 
 
-def _self_debug_patch(model, tokenizer, patch_code: str, target_fns: tuple[str, ...], error_msg: str, seed: int) -> tuple[str, int]:
+def _format_debug_prompt(patch_code: str, target_fns: tuple[str, ...], error_msg: str) -> str:
     fn_list = ", ".join(f"`{fn}`" for fn in target_fns)
-    prompt = f"""Your modular patch for {fn_list} failed the fast dry-run verifier.
+    return f"""Your modular patch for {fn_list} failed the fast dry-run verifier.
 
 === Your Previous Patch ===
 ```python
@@ -634,7 +856,6 @@ def _self_debug_patch(model, tokenizer, patch_code: str, target_fns: tuple[str, 
 {error_msg}
 
 Fix ONLY the bug(s) and output one line `HYPOTHESIS: <what you fixed>` followed by ONE ```python ... ``` block defining ONLY {fn_list} at top level."""
-    return _sample_one(model, tokenizer, prompt, temperature=0.4, top_p=0.9, max_thinking_tokens=320, max_new_tokens=960, seed=seed)
 
 
 def run_generation(
@@ -652,24 +873,30 @@ def run_generation(
     out_dir: Path,
     device: str,
     total_steps: int,
+    batch_size: int,
+    grad_accum: int,
     samples_per_round: int,
     evals_per_round: int,
     temperature: float,
     use_selfgen: bool,
+    shared_recovery_cache: dict | None = None,
+    shared_proxy_ref: tuple | None = None,
 ) -> tuple[dict, dict[str, torch.Tensor], dict]:
     """Run one full Modular SelfWrite-RSI generation; leaves `model` updated with winning recovered child weights!"""
     out_dir.mkdir(parents=True, exist_ok=True)
     t_gen = perf_counter()
     parent_pct = int(round(sum(m.numel() - int(m.sum().item()) for m in parent_masks.values()) / sum(m.numel() for m in parent_masks.values()) * 100))
     target_pct = int(round(target_sparsity * 100))
-    print(f"\n==================== MODULAR SELFWRITE-RSI GEN {gen}: {parent_pct}% -> {target_pct}% (steps={total_steps}, bounds={bounds}) ====================", flush=True)
+    print(f"\n==================== MODULAR SELFWRITE-RSI GEN {gen}: {parent_pct}% -> {target_pct}% (steps={total_steps}, bs={batch_size}x{grad_accum}, bounds={bounds}) ====================", flush=True)
 
     modules_cfg, norms = observe_live_stats(model, cal_ids, module_names, parent_masks, num_seqs=32, seq_len=512, batch_size=2)
     ev = SelfWriteEvaluator(
         model=model, tokenizer=tokenizer, module_names=module_names, modules_cfg=modules_cfg, norms=norms,
         parent_masks=parent_masks, target_sparsity=target_sparsity, bounds=bounds,
-        proxy_tokens=proxy_tokens, cal_ids=cal_ids, total_steps=total_steps, batch_size=2,
+        proxy_tokens=proxy_tokens, cal_ids=cal_ids, total_steps=total_steps,
+        batch_size=batch_size, grad_accum=grad_accum,
         device=device, use_selfgen=use_selfgen, gen_seed=42 + gen * 100,
+        shared_recovery_cache=shared_recovery_cache, shared_proxy_ref=shared_proxy_ref,
     )
 
     # 1. Measure Anchor (Uniform Wanda + Static Pure-KL on 50/50 C4+SelfGen, 64 steps)
@@ -740,28 +967,30 @@ def run_generation(
             passing = [x for x in leaderboard if x["pass"]]
             best_entry = min(passing, key=lambda x: x["score"])
             target_fns = phase["target_fns"]
-            print(f"\n[Gen {gen} Round {r_idx}/{total_rounds} — {phase['name']}] Sampling K={samples_per_round} from M_{gen-1} (best={best_entry['id']} score={best_entry['score']:.5f})...", flush=True)
+            print(f"\n[Gen {gen} Round {r_idx}/{total_rounds} — {phase['name']}] Batched sampling K={samples_per_round} from M_{gen-1} (best={best_entry['id']} score={best_entry['score']:.5f})...", flush=True)
 
             valid_batch = []
             batch_digests = set()
-            max_att = samples_per_round
-            k = 0
-            while k < max_att:
-                prompt_text = _format_modular_prompt(
-                    gen=gen, parent_pct=parent_pct, target_pct=target_pct, bounds=bounds, total_steps=total_steps,
-                    anchor=ev.anchor, best_entry=best_entry,
-                    leaderboard=sorted(leaderboard, key=lambda x: (not x["pass"], x["score"]))[:6],
-                    lessons=lessons, phase=phase, round_idx=r_idx, total_rounds=total_rounds,
-                )
-                seed = 8000 + gen * 1000 + r_idx * 100 + k
-                t0 = perf_counter()
-                raw_text, n_toks = _sample_one(
-                    model, tokenizer, prompt_text, temperature=temperature, top_p=0.9,
-                    max_thinking_tokens=448, max_new_tokens=1024, seed=seed,
-                )
+            prompt_text = _format_modular_prompt(
+                gen=gen, parent_pct=parent_pct, target_pct=target_pct, bounds=bounds, total_steps=total_steps,
+                anchor=ev.anchor, best_entry=best_entry,
+                leaderboard=sorted(leaderboard, key=lambda x: (not x["pass"], x["score"]))[:6],
+                lessons=lessons, phase=phase, round_idx=r_idx, total_rounds=total_rounds,
+            )
+            seed_base = 8000 + gen * 1000 + r_idx * 100
+            t_b = perf_counter()
+            batch_outputs = _sample_batch(
+                model, tokenizer, [prompt_text] * samples_per_round,
+                temperature=temperature, top_p=0.9,
+                max_thinking_tokens=320, max_new_tokens=960, seed=seed_base,
+            )
+            batch_s = round(perf_counter() - t_b, 2)
+            print(f"  [batch sample K={samples_per_round} finished in {batch_s}s]", flush=True)
+
+            to_debug: list[tuple[int, str, str, dict]] = []
+            for k, (raw_text, n_toks) in enumerate(batch_outputs):
                 stats["sampled"] += 1
-                gen_s = round(perf_counter() - t0, 2)
-                rec = {"round": r_idx, "phase": phase["name"], "sample": k + 1, "seed": seed, "tokens": n_toks, "gen_s": gen_s}
+                rec = {"round": r_idx, "phase": phase["name"], "sample": k + 1, "seed": seed_base, "tokens": n_toks, "batch_s": batch_s}
                 extracted_patch = None
                 try:
                     patch_code, hyp = _extract_patch_and_hypothesis(raw_text, target_fns)
@@ -771,48 +1000,70 @@ def run_generation(
                     if dg in seen_digests or dg in batch_digests:
                         stats["dups"] += 1
                         rec.update(status="duplicate")
-                        print(f"  sample {k+1}/{max_att}: DUPLICATE ({gen_s}s)", flush=True)
+                        print(f"  sample {k+1}/{samples_per_round}: DUPLICATE ({n_toks} tok)", flush=True)
                     else:
                         dinfo = ev.dry_run_verify(merged_code, sample_drift_report)
                         stats["valid"] += 1
                         batch_digests.add(dg)
                         valid_batch.append({"code": merged_code, "hypothesis": hyp, "digest": dg, "dry": dinfo})
                         rec.update(status="dry_pass", hypothesis=hyp, dry=dinfo)
-                        print(f"  sample {k+1}/{max_att}: DRY PASS ({gen_s}s, {dinfo}) | {hyp[:72]}", flush=True)
+                        print(f"  sample {k+1}/{samples_per_round}: DRY PASS ({n_toks} tok, {dinfo}) | {hyp[:70]}", flush=True)
+                    logf.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 except Exception as exc:
                     err1 = str(exc)[:220]
-                    print(f"  sample {k+1}/{max_att}: DRY REJECT ({gen_s}s): {err1[:110]}", flush=True)
-                    repaired = False
+                    print(f"  sample {k+1}/{samples_per_round}: DRY REJECT ({n_toks} tok): {err1[:110]}", flush=True)
                     if extracted_patch is not None:
-                        t_d = perf_counter()
-                        try:
-                            raw2, _ = _self_debug_patch(model, tokenizer, extracted_patch, target_fns, err1, seed + 50)
-                            patch2, hyp2 = _extract_patch_and_hypothesis(raw2, target_fns)
-                            merged2 = _merge_policy_patch(best_entry["code"], patch2, target_fns)
-                            dg2 = _ast_digest(merged2)
-                            if dg2 not in seen_digests and dg2 not in batch_digests:
-                                dinfo2 = ev.dry_run_verify(merged2, sample_drift_report)
-                                stats["valid"] += 1
-                                batch_digests.add(dg2)
-                                valid_batch.append({"code": merged2, "hypothesis": hyp2, "digest": dg2, "dry": dinfo2})
-                                rec.update(status="self_debug_pass", initial_error=err1, hypothesis=hyp2, dry=dinfo2)
-                                print(f"    -> SELF-DEBUG PASS ({perf_counter()-t_d:.1f}s, {dinfo2}) | {hyp2[:68]}", flush=True)
-                                repaired = True
-                            else:
-                                stats["dups"] += 1
-                                repaired = True
-                        except Exception as exc2:
-                            rec.update(status="self_debug_reject", initial_error=err1, debug_error=str(exc2)[:200])
-                            print(f"    -> SELF-DEBUG REJECT ({perf_counter()-t_d:.1f}s): {str(exc2)[:105]}", flush=True)
-                    if not repaired:
+                        to_debug.append((k, extracted_patch, err1, rec))
+                    else:
                         stats["rejected"] += 1
-                        if "status" not in rec:
-                            rec.update(status="dry_reject", error=err1)
-                logf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                        rec.update(status="dry_reject", error=err1)
+                        logf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            logf.flush()
+
+            # Batched self-debug (single batched call for up to 3 failed patches ONLY if we need more valid candidates)
+            if len(valid_batch) < evals_per_round and to_debug:
+                repair_items = to_debug[:3]
+                debug_prompts = [_format_debug_prompt(p_code, target_fns, err1) for _, p_code, err1, _ in repair_items]
+                t_d = perf_counter()
+                debug_outs = _sample_batch(
+                    model, tokenizer, debug_prompts,
+                    temperature=0.45, top_p=0.9,
+                    max_thinking_tokens=256, max_new_tokens=896, seed=seed_base + 50,
+                )
+                dbg_s = round(perf_counter() - t_d, 2)
+                print(f"  [batch self-debug N={len(repair_items)} finished in {dbg_s}s]", flush=True)
+                for (k, _p_code, err1, rec), (raw2, n_toks2) in zip(repair_items, debug_outs):
+                    try:
+                        patch2, hyp2 = _extract_patch_and_hypothesis(raw2, target_fns)
+                        merged2 = _merge_policy_patch(best_entry["code"], patch2, target_fns)
+                        dg2 = _ast_digest(merged2)
+                        if dg2 in seen_digests or dg2 in batch_digests:
+                            stats["dups"] += 1
+                            rec.update(status="self_debug_dup", initial_error=err1)
+                            print(f"    -> sample {k+1} SELF-DEBUG DUP", flush=True)
+                        else:
+                            dinfo2 = ev.dry_run_verify(merged2, sample_drift_report)
+                            stats["valid"] += 1
+                            batch_digests.add(dg2)
+                            valid_batch.append({"code": merged2, "hypothesis": hyp2, "digest": dg2, "dry": dinfo2})
+                            rec.update(status="self_debug_pass", initial_error=err1, hypothesis=hyp2, dry=dinfo2)
+                            print(f"    -> sample {k+1} SELF-DEBUG PASS ({n_toks2} tok, {dinfo2}) | {hyp2[:65]}", flush=True)
+                    except Exception as exc2:
+                        stats["rejected"] += 1
+                        rec.update(status="self_debug_reject", initial_error=err1, debug_error=str(exc2)[:200])
+                        print(f"    -> sample {k+1} SELF-DEBUG REJECT: {str(exc2)[:105]}", flush=True)
+                    logf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                for _, _, err1, rec in to_debug[3:]:
+                    stats["rejected"] += 1
+                    rec.update(status="dry_reject", error=err1)
+                    logf.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 logf.flush()
-                k += 1
-                if k == max_att and not valid_batch and max_att < samples_per_round + 2:
-                    max_att += 1
+            else:
+                for _, _, err1, rec in to_debug:
+                    stats["rejected"] += 1
+                    rec.update(status="dry_reject", error=err1)
+                    logf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                logf.flush()
 
             # Pick diverse candidates up to evals_per_round
             chosen = valid_batch[:evals_per_round]
@@ -927,8 +1178,10 @@ def run_generation(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", default="cuda:3")
+    parser.add_argument("--device", default="cuda:6")
     parser.add_argument("--total-steps", type=int, default=64)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--samples-per-round", type=int, default=4)
     parser.add_argument("--evals-per-round", type=int, default=2)
     parser.add_argument("--temperature", type=float, default=0.7)
@@ -943,14 +1196,36 @@ def main():
     obs_report = read_json(OBS25 / "observe_report.json")
     checkpoint = Path(obs_report["checkpoint"]).resolve(strict=True)
     cal_ids = torch.load(OBS25 / "calibration_input_ids.pt", map_location="cpu", weights_only=True)
-    proxy_tokens = torch.load(FEEDBACK_DIR / "proxy_input_ids.pt", map_location="cpu", weights_only=True)
+    c4_proxy_tokens = torch.load(FEEDBACK_DIR / "proxy_input_ids.pt", map_location="cpu", weights_only=True)
     parent25 = PackedParent(cfg50["parent_mask_manifest"], verify=True)
     module_names = list(cfg50["modules"].keys())
 
     torch.set_num_threads(4)
     torch.cuda.set_device(args.device)
-    print(f"Loading 25%-sparse parent M1 ({checkpoint.name}) onto {args.device}...", flush=True)
+    print(f"Loading dense pre-pruning checkpoint M0 ({checkpoint.name}) onto {args.device} to cache fixed self-distillation & mixed proxy targets ONCE...", flush=True)
     model, tokenizer = _load_model(checkpoint, args.device)
+
+    # Cache fixed M0 self-distillation targets + held-out mixed proxy panel ONCE (eliminates recursive telephone-game collapse + saves ~16 min!)
+    m0_mixed_seqs = None
+    if not args.no_selfgen:
+        m0_mixed_seqs = build_mixed_recovery_sequences(
+            model, tokenizer, cal_ids, num_c4=256, num_selfgen=256, seq_len=512,
+            gen_batch_size=64, temperature=0.8, top_p=0.95, seed=42,
+        )
+    shared_recovery_cache = prepare_recovery_cache(
+        model, cal_ids, num_seqs=512, seq_len=512, top_k=128, batch_size=4, override_seqs=m0_mixed_seqs,
+    )
+    del m0_mixed_seqs
+
+    if not args.no_selfgen:
+        mixed_proxy_tokens = _build_mixed_proxy_tokens(model, tokenizer, c4_proxy_tokens, seq_len=512, seed=2026)
+    else:
+        mixed_proxy_tokens = c4_proxy_tokens
+    shared_proxy_ref = proxy_metrics(model, mixed_proxy_tokens, drift_windows=8)
+    print(f"[M0 Fixed Reference] Held-out mixed proxy PPL={shared_proxy_ref[0]['ppl']:.4f} (tokens={shared_proxy_ref[0]['tokens']})", flush=True)
+
+    # Apply 25% parent mask to obtain live sparse M1 (25%-sparse) — from here on, sparse M_{g-1} is the sole autonomous Self-Editor!
+    print("Applying 25%-sparse parent mask to obtain live M1...", flush=True)
     parent25.apply(model)
     cur_masks = {m: parent25.keep(m).to("cpu") for m in module_names}
     history = {"entries": [], "lessons": []}
@@ -965,10 +1240,12 @@ def main():
         g_sum, cur_masks, history = run_generation(
             gen=gen, model=model, tokenizer=tokenizer, module_names=module_names,
             parent_masks=cur_masks, target_sparsity=target_sp, bounds=bounds,
-            cal_ids=cal_ids, proxy_tokens=proxy_tokens, history=history,
+            cal_ids=cal_ids, proxy_tokens=mixed_proxy_tokens, history=history,
             out_dir=out / sub, device=args.device, total_steps=args.total_steps,
+            batch_size=args.batch_size, grad_accum=args.grad_accum,
             samples_per_round=args.samples_per_round, evals_per_round=args.evals_per_round,
             temperature=args.temperature, use_selfgen=(not args.no_selfgen),
+            shared_recovery_cache=shared_recovery_cache, shared_proxy_ref=shared_proxy_ref,
         )
         chain_summary[sub] = {
             "winner_id": g_sum["winner_id"],

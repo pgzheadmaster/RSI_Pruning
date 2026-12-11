@@ -41,7 +41,7 @@ _TORCH = set(
 )
 _LINALG = {"norm", "vector_norm", "solve", "svdvals", "cholesky", "cholesky_ex", "solve_triangular", "pinv", "inv", "eigh", "lstsq"}
 _MATH = {"sqrt", "log", "log1p", "log2", "log10", "exp", "expm1", "fabs", "pow", "isfinite", "isnan", "ceil", "floor", "cos", "sin", "pi"}
-_FUNCTIONAL = {"cross_entropy", "kl_div", "mse_loss", "l1_loss", "smooth_l1_loss", "cosine_similarity", "log_softmax", "softmax", "relu", "silu", "gelu", "normalize", "huber_loss"}
+_FUNCTIONAL = {"cross_entropy", "nll_loss", "kl_div", "mse_loss", "l1_loss", "smooth_l1_loss", "cosine_similarity", "log_softmax", "softmax", "relu", "silu", "gelu", "normalize", "huber_loss"}
 _TENSOR = set(
     """L Q R S T U Vh abs add add_ addmm addmm_ all amax amin any argsort bmm bool cholesky_inverse cholesky_solve clamp clamp_ clamp_max clamp_max_
     clamp_min clamp_min_ clone contiguous copy_ cpu cumsum detach device diag diag_embed diagonal dim
